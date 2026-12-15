@@ -14,7 +14,9 @@ end
 const REPO_ROOT = normpath(joinpath(@__DIR__, ".."))
 const SUMMARY_COLUMNS = [
     "horizon", "completed_candidates", "best_objective", "data_score",
-    "temporal_penalty", "selected_run", "stage_status",
+    "temporal_penalty", "dark_figure", "recent_dark_figure",
+    "dark_figure_status",
+    "selected_run", "stage_status",
 ]
 const DASHBOARD_BASE_FILES = [
     "trajectory_dashboard.html",
@@ -41,7 +43,8 @@ function usage()
       julia --project=. scripts/refresh_run_report.jl \\
         --run-dir PATH --profile PATH --gt-dir PATH [--output-dir PATH] [--title TEXT] [--force] [--no-png]
 
-    --run-dir must contain day_<horizon>_seed_* candidate directories.
+    --run-dir should contain day_<horizon>_seed_* directories, or point to a fit/
+    directory containing slurm_day_<horizon>_round_*/candidate_* directories.
     --profile is the TemporalAdjustment TOML profile used to score candidates.
     --gt-dir accepts scorer GT files; daily_age_total detections/deaths are
     preferred over daily_detections.csv and daily_deaths.csv when present.
@@ -106,10 +109,11 @@ end
 function candidate_horizons(run_dir)
     horizons = Int[]
     for name in readdir(run_dir)
-        matched = match(r"^day_(\d+)_seed_", name)
-        matched === nothing && continue
         isdir(joinpath(run_dir, name)) || continue
-        push!(horizons, parse(Int, matched.captures[1]))
+        direct = match(r"^day_(\d+)_seed_", name)
+        batch = match(r"^slurm_day_(\d+)_round_\d+(?:_|$)", name)
+        matched = direct === nothing ? batch : direct
+        matched === nothing || push!(horizons, parse(Int, matched.captures[1]))
     end
     sort!(unique!(horizons))
 end
@@ -152,9 +156,28 @@ function temporal_penalty(candidate, horizon, profile)
     smoothness_weight * mean(jumps) + reversal_weight * mean(reversals)
 end
 
+function candidate_group_key(name)
+    replicate = match(r"^(candidate_\d+)_replicate_\d+_seed_\d+$", basename(name))
+    replicate === nothing ? name : joinpath(dirname(name), replicate.captures[1])
+end
+
+function dark_figure_ratio(report; recent=false)
+    dark_figure = get(report, "dark_figure", nothing)
+    dark_figure isa AbstractDict || return nothing
+    if recent
+        dark_figure = get(dark_figure, "recent", nothing)
+        dark_figure isa AbstractDict || return nothing
+    end
+    ratio = get(dark_figure, "ratio", nothing)
+    ratio isa Real && isfinite(Float64(ratio)) ? Float64(ratio) : nothing
+end
+
 function candidate_scores(run_dir, horizon, profile)
-    results = NamedTuple[]
+    names_by_group = Dict{String,Vector{String}}()
+    records_by_group = Dict{String,Vector{NamedTuple}}()
     for name in candidate_directories(run_dir, horizon)
+        group = candidate_group_key(name)
+        push!(get!(names_by_group, group, String[]), name)
         directory = joinpath(run_dir, name)
         report_path = joinpath(directory, "evaluation.json")
         config_path = joinpath(directory, "config_candidate.json")
@@ -173,18 +196,205 @@ function candidate_scores(run_dir, horizon, profile)
             continue
         end
         data_score = Float64(report["score"])
-        penalty = temporal_penalty(candidate, horizon, profile)
-        push!(results, (
+        record = (
             run=name,
             directory=directory,
             output=output_path,
             completed_at=stat(report_path).mtime,
-            objective=data_score + penalty,
             data_score=data_score,
+            dark_figure=dark_figure_ratio(report),
+            recent_dark_figure=dark_figure_ratio(report; recent=true),
+            config=candidate,
+        )
+        push!(get!(records_by_group, group, NamedTuple[]), record)
+    end
+
+    results = NamedTuple[]
+    for group in sort!(collect(keys(records_by_group)))
+        records = records_by_group[group]
+        scores = [record.data_score for record in records]
+        median_score = median(scores)
+        representative = records[argmin(abs.(scores .- median_score))]
+        dark_figures = Float64[
+            record.dark_figure for record in records
+            if record.dark_figure !== nothing
+        ]
+        median_dark_figure = isempty(dark_figures) ? nothing : median(dark_figures)
+        recent_dark_figures = Float64[
+            record.recent_dark_figure for record in records
+            if record.recent_dark_figure !== nothing
+        ]
+        median_recent_dark_figure = isempty(recent_dark_figures) ? nothing :
+            median(recent_dark_figures)
+        penalty = median([
+            temporal_penalty(record.config, horizon, profile) for record in records
+        ])
+        push!(results, (
+            run=representative.run,
+            directory=representative.directory,
+            output=representative.output,
+            completed_at=maximum(record.completed_at for record in records),
+            objective=median_score + penalty,
+            data_score=median_score,
+            dark_figure=median_dark_figure,
+            recent_dark_figure=median_recent_dark_figure,
+            dark_figure_status=median_dark_figure === nothing ? "not recorded" :
+                2.5 <= median_dark_figure <= 4.0 ? "within target" : "outside target",
             penalty=penalty,
+            completed_replicates=length(records),
+            expected_replicates=length(names_by_group[group]),
+            replicate_runs=[record.run for record in records],
         ))
     end
     results
+end
+
+function selected_strain_statistics(selected, horizons)
+    rows = NamedTuple[]
+    for horizon in horizons
+        candidate = selected[horizon]
+        series = TrajectoryVisualization.read_trajectory(
+            candidate.output, 1; include_variants=true,
+        )
+        by_strain = Dict{String,Dict{String,Float64}}()
+        for (key, values) in series
+            match_result = match(r"^daily_variant_(detections|deaths)_(.+)$", key)
+            match_result === nothing && continue
+            measure, strain = match_result.captures
+            stop = min(horizon, length(values))
+            total = sum(@view values[1:stop])
+            get!(by_strain, strain, Dict{String,Float64}())[measure] = total
+        end
+        for strain in sort!(collect(keys(by_strain)))
+            totals = by_strain[strain]
+            push!(rows, (
+                horizon=horizon,
+                strain=strain,
+                detections=get(totals, "detections", 0.0),
+                deaths=get(totals, "deaths", 0.0),
+                run=candidate.run,
+            ))
+        end
+    end
+    rows
+end
+
+function write_strain_statistics_csv(path, rows)
+    open(path, "w") do io
+        println(io, "horizon,strain,detections,deaths,selected_run")
+        for row in rows
+            println(io, join(csv_escape.((row.horizon, row.strain,
+                @sprintf("%.0f", row.detections), @sprintf("%.0f", row.deaths),
+                row.run)), ","))
+        end
+    end
+end
+
+function collect_attack_rates!(rows, value, source, path="")
+    if value isa AbstractDict
+        for (key, child) in value
+            key_string = string(key)
+            child_path = isempty(path) ? key_string : "$path.$key_string"
+            normalized_key = lowercase(replace(key_string, r"[^A-Za-z0-9]" => ""))
+            if endswith(normalized_key, "attackrate") &&
+               child isa Real && isfinite(Float64(child))
+                push!(rows, (source=source, metric_path=child_path,
+                             attack_rate=Float64(child)))
+            end
+            collect_attack_rates!(rows, child, source, child_path)
+        end
+    elseif value isa AbstractVector
+        for (index, child) in enumerate(value)
+            collect_attack_rates!(rows, child, source, "$path[$index]")
+        end
+    end
+    rows
+end
+
+function saved_household_attack_rates(run_dir)
+    run_root = dirname(normpath(run_dir))
+    screen_dir = joinpath(run_root, "screen")
+    paths = String[]
+    for name in ("screen_result.json", "starting_point_result.json", "grid_result.json")
+        path = joinpath(run_root, name)
+        isfile(path) && push!(paths, path)
+    end
+    if isdir(screen_dir)
+        for (directory, _, filenames) in walkdir(screen_dir), filename in filenames
+            endswith(lowercase(filename), ".json") &&
+                push!(paths, joinpath(directory, filename))
+        end
+    end
+    rows = NamedTuple[]
+    for path in sort!(unique(paths))
+        data = try
+            JSON.parsefile(path)
+        catch
+            continue
+        end
+        source = relpath(path, run_root)
+        collect_attack_rates!(rows, data, source)
+    end
+    rows
+end
+
+finite_number(value) =
+    value isa Real && isfinite(Float64(value)) ? Float64(value) : nothing
+
+function saved_screen_dark_figures(run_dir)
+    screen_dir = joinpath(dirname(normpath(run_dir)), "screen")
+    isdir(screen_dir) || return NamedTuple[]
+    rows = NamedTuple[]
+    for (directory, _, filenames) in walkdir(screen_dir), filename in filenames
+        filename == "evaluation.json" || continue
+        path = joinpath(directory, filename)
+        data = try
+            JSON.parsefile(path)
+        catch
+            continue
+        end
+        dark_figure = get(data, "dark_figure", nothing)
+        dark_figure isa AbstractDict || continue
+        ratio = finite_number(get(dark_figure, "ratio", nothing))
+        ratio === nothing && continue
+        recent = get(dark_figure, "recent", nothing)
+        recent = recent isa AbstractDict ? recent : Dict{String,Any}()
+        horizon_match = match(r"day_(\d+)(?:[/\\]|_)", path)
+        horizon_match === nothing && continue
+        push!(rows, (
+            horizon=parse(Int, horizon_match.captures[1]),
+            ratio=ratio,
+            recent_ratio=finite_number(get(recent, "ratio", nothing)),
+            status=string(get(dark_figure, "status", "not recorded")),
+            recent_status=string(get(recent, "status", "not recorded")),
+            infections=finite_number(get(dark_figure, "infections", nothing)),
+            detections=finite_number(get(dark_figure, "detections", nothing)),
+            source=relpath(path, dirname(screen_dir)),
+        ))
+    end
+    sort!(rows; by=row -> (row.horizon, row.source))
+end
+
+function write_screen_dark_figure_csv(path, rows)
+    optional(value) = value === nothing ? "" : @sprintf("%.6f", value)
+    open(path, "w") do io
+        println(io, "horizon,dark_figure,recent_dark_figure,status,recent_status,infections,detections,source")
+        for row in rows
+            println(io, join(csv_escape.((row.horizon, optional(row.ratio),
+                optional(row.recent_ratio), row.status, row.recent_status,
+                optional(row.infections), optional(row.detections), row.source)), ","))
+        end
+    end
+end
+
+function write_household_attack_rates_csv(path, rows)
+    open(path, "w") do io
+        println(io, "source,metric_path,household_attack_rate")
+        for row in rows
+            println(io, join(csv_escape.((row.source, row.metric_path,
+                @sprintf("%.6f", row.attack_rate))), ","))
+        end
+    end
 end
 
 best_run(results, horizon) = begin
@@ -200,12 +410,28 @@ end
 
 function candidate_directories(run_dir, horizon)
     prefix = "day_$(horizon)_seed_"
-    filter(name -> startswith(name, prefix) && isdir(joinpath(run_dir, name)),
-           readdir(run_dir))
+    directories = String[]
+    for name in readdir(run_dir)
+        path = joinpath(run_dir, name)
+        isdir(path) || continue
+        batch = match(r"^slurm_day_(\d+)_round_\d+(?:_|$)", name)
+        if startswith(name, prefix)
+            push!(directories, name)
+        elseif batch !== nothing && parse(Int, batch.captures[1]) == horizon
+            for candidate in readdir(path)
+                startswith(candidate, "candidate_") || continue
+                isdir(joinpath(path, candidate)) || continue
+                push!(directories, joinpath(name, candidate))
+            end
+        end
+    end
+    sort!(directories)
 end
 
 function candidate_counts(run_dir, horizon, stable_candidates)
-    stable_names = Set(candidate.run for candidate in stable_candidates)
+    stable_names = Set(
+        run for candidate in stable_candidates for run in candidate.replicate_runs
+    )
     completed = failed = unfinished = 0
     for name in candidate_directories(run_dir, horizon)
         directory = joinpath(run_dir, name)
@@ -350,13 +576,18 @@ function write_summary_csv(path, rows)
         for row in rows
             candidate = row.selected
             values = if candidate === nothing
-                (row.horizon, row.counts.completed, "", "", "", "", row.stage)
+                (row.horizon, row.counts.completed, "", "", "", "", "", "",
+                 "", row.stage)
             else
                 (row.horizon, row.counts.completed,
                  @sprintf("%.6f", candidate.objective),
                  @sprintf("%.6f", candidate.data_score),
                  @sprintf("%.6f", candidate.penalty),
-                 candidate.run, row.stage)
+                 candidate.dark_figure === nothing ? "" :
+                     @sprintf("%.6f", candidate.dark_figure),
+                 candidate.recent_dark_figure === nothing ? "" :
+                     @sprintf("%.6f", candidate.recent_dark_figure),
+                 candidate.dark_figure_status, candidate.run, row.stage)
             end
             println(io, join(csv_escape.(values), ","))
         end
@@ -381,7 +612,7 @@ end
 
 function write_candidate_scores_csv(path, candidates_by_horizon)
     open(path, "w") do io
-        println(io, "horizon,candidate_order,completed_at,data_score,temporal_penalty,objective_score,best_objective_so_far,run")
+        println(io, "horizon,candidate_order,completed_at,data_score,temporal_penalty,objective_score,dark_figure,recent_dark_figure,dark_figure_status,completed_replicates,expected_replicates,best_objective_so_far,run")
         for horizon in sort!(collect(keys(candidates_by_horizon)))
             candidates = sort!(
                 copy(candidates_by_horizon[horizon]);
@@ -399,6 +630,13 @@ function write_candidate_scores_csv(path, candidates_by_horizon)
                     @sprintf("%.6f", candidate.data_score),
                     @sprintf("%.6f", candidate.penalty),
                     @sprintf("%.6f", candidate.objective),
+                    candidate.dark_figure === nothing ? "" :
+                        @sprintf("%.6f", candidate.dark_figure),
+                    candidate.recent_dark_figure === nothing ? "" :
+                        @sprintf("%.6f", candidate.recent_dark_figure),
+                    candidate.dark_figure_status,
+                    candidate.completed_replicates,
+                    candidate.expected_replicates,
                     @sprintf("%.6f", best_so_far), candidate.run,
                 ), ","))
             end
@@ -503,6 +741,8 @@ function write_overview_figures(output_dir, prefix, horizons, selected, series_b
 end
 
 function write_report_html(path, options, rows, stable_horizons, prefix, latest_checkpoint;
+                           strain_rows=NamedTuple[], attack_rate_rows=NamedTuple[],
+                           screen_dark_rows=NamedTuple[],
                            include_png=true)
     run_dir = options["run-dir"]
     gt_source = options["gt-dir"]
@@ -511,7 +751,7 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
     timestamp = Dates.format(now(), dateformat"yyyy-mm-dd HH:MM:SS")
     note = "Refreshed $timestamp from $(run_dir). No simulations were replayed. " *
            "Aggregate detection/death overlays use scorer GT totals when available. " *
-           "All daily_variant_* curves are excluded."
+           "Daily strain curves are excluded; numeric strain totals are included."
     warning = if !checkpoint_exists(run_dir, latest_horizon)
         "Day $latest_horizon is in progress: $(latest.counts.completed) completed, " *
         "$(latest.counts.failed) failed, $(latest.counts.unfinished) unfinished. " *
@@ -526,11 +766,16 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
     for row in rows
         candidate = row.selected
         cells = if candidate === nothing
-            "<td>—</td><td>—</td><td>—</td>"
+            "<td>—</td><td>—</td><td>—</td><td>—</td><td>—</td><td>—</td>"
         else
             "<td>$(@sprintf("%.6f", candidate.objective))</td>" *
             "<td>$(@sprintf("%.6f", candidate.data_score))</td>" *
-            "<td>$(@sprintf("%.6f", candidate.penalty))</td>"
+            "<td>$(@sprintf("%.6f", candidate.penalty))</td>" *
+            "<td>$(candidate.dark_figure === nothing ? "Not recorded" :
+                @sprintf("%.4f", candidate.dark_figure))</td>" *
+            "<td>$(candidate.recent_dark_figure === nothing ? "Not recorded" :
+                @sprintf("%.4f", candidate.recent_dark_figure))</td>" *
+            "<td>$(escape_html(candidate.dark_figure_status))</td>"
         end
         println(table_rows,
             "<tr><td>Day $(row.horizon)</td><td>$(row.counts.completed)</td>" *
@@ -539,12 +784,12 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
         dashboard = "dashboards/day_$(row.horizon)/trajectory_dashboard"
         stable_count = row.counts.completed
         status = checkpoint_exists(run_dir, row.horizon) ?
-            "stable completed candidate" : "best completed candidate so far; stage in progress"
+            "stable completed output" : "best completed output so far; stage in progress"
         plural = stable_count == 1 ? "" : "s"
         dashboard_asset = dashboard * (include_png ? ".png" : ".svg")
         println(cards,
             """<article class="candidate"><h3>Day $(row.horizon) · objective $(@sprintf("%.6f", candidate.objective))</h3>""",
-            """<p>$stable_count stable completed candidate$plural · $(escape_html(status)) · best run <code>$(escape_html(candidate.run))</code></p>""",
+            """<p>$stable_count completed output$plural · $(escape_html(status)) · representative run <code>$(escape_html(candidate.run))</code></p>""",
             """<a href="$dashboard_asset"><img src="$dashboard_asset" alt="Best day $(row.horizon) trajectory dashboard"></a>""",
             """<p><a class="button" href="$(dashboard).html">Open interactive dashboard</a></p></article>""")
     end
@@ -565,6 +810,55 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
         <article><h3>Deaths</h3><a href="$(deaths)$(image_extension)"><img src="$(deaths)$(image_extension)" alt="Best deaths by horizon versus ground truth"></a><p><a href="$(deaths).svg">SVG</a></p></article></div>
         <p><a href="$(daily)" download>Daily comparison CSV</a> · <a href="$(scores)" download>Candidate score CSV</a></p></section>"""
     end
+    strain_table = IOBuffer()
+    for row in strain_rows
+        println(strain_table,
+            "<tr><td>Day $(row.horizon)</td><td>$(escape_html(row.strain))</td>" *
+            "<td>$(@sprintf("%.0f", row.detections))</td>" *
+            "<td>$(@sprintf("%.0f", row.deaths))</td>" *
+            "<td><code>$(escape_html(row.run))</code></td></tr>")
+    end
+    strain_section = if isempty(strain_rows)
+        "<p>No saved strain-specific detection/death series were found in the selected outputs.</p>"
+    else
+        """<div class="table-wrap"><table><thead><tr><th>Horizon</th><th>Strain</th>
+        <th>Cumulative detections</th><th>Cumulative deaths</th><th>Representative run</th>
+        </tr></thead><tbody>$(String(take!(strain_table)))</tbody></table></div>"""
+    end
+    attack_table = IOBuffer()
+    for row in attack_rate_rows
+        println(attack_table,
+            "<tr><td><code>$(escape_html(row.source))</code></td>" *
+            "<td><code>$(escape_html(row.metric_path))</code></td>" *
+            "<td>$(@sprintf("%.6f", row.attack_rate))</td></tr>")
+    end
+    attack_section = if isempty(attack_rate_rows)
+        "<p>No saved household attack-rate values were found in the screening/grid JSON files. " *
+        "This rate cannot be reconstructed from daily household-attribution aggregates.</p>"
+    else
+        """<div class="table-wrap"><table><thead><tr><th>Saved source</th><th>Metric</th>
+        <th>Household attack rate</th></tr></thead><tbody>$(String(take!(attack_table)))</tbody></table></div>"""
+    end
+    screen_dark_summary = IOBuffer()
+    for horizon in sort!(unique(row.horizon for row in screen_dark_rows))
+        candidates = filter(row -> row.horizon == horizon, screen_dark_rows)
+        ratios = [row.ratio for row in candidates]
+        recent_ratios = Float64[
+            row.recent_ratio for row in candidates if row.recent_ratio !== nothing
+        ]
+        recent_text = isempty(recent_ratios) ? "Not recorded" :
+            @sprintf("%.4f", median(recent_ratios))
+        println(screen_dark_summary,
+            "<tr><td>Day $horizon</td><td>$(length(candidates))</td>" *
+            "<td>$(@sprintf("%.4f", median(ratios)))</td><td>$recent_text</td></tr>")
+    end
+    screen_dark_section = if isempty(screen_dark_rows)
+        "<p>No saved screening dark-figure evaluations were found.</p>"
+    else
+        """<div class="table-wrap"><table><thead><tr><th>Horizon</th><th>Evaluations</th>
+        <th>Median overall ratio</th><th>Median recent ratio</th></tr></thead>
+        <tbody>$(String(take!(screen_dark_summary)))</tbody></table></div>"""
+    end
 
     open(path, "w") do io
         println(io, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
@@ -577,15 +871,35 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
         println(io, "<p class=\"warning\">$(escape_html(warning))</p>")
         println(io, "<section><h2>Optimizer progress</h2>")
         println(io, "<p>Objective is profile score plus temporal penalty (lower is better). " *
-                    "Charts include completed saved outputs only.</p>")
+                    "Charts include completed saved outputs only. SLURM candidate groups use the " *
+                    "median score of completed replicates. Dark figure is infection episodes " *
+                    "divided by detections, with a 2.5–4.0 target; the displayed trajectory is the " *
+                    "replicate closest to that median.</p>")
         println(io, "<div class=\"table-wrap\"><table><thead><tr>" *
-                    "<th>Horizon</th><th>Completed candidates</th><th>Best objective</th>" *
-                    "<th>Data score</th><th>Temporal penalty</th><th>Stage status</th>" *
+                    "<th>Horizon</th><th>Completed outputs</th><th>Best objective</th>" *
+                    "<th>Data score</th><th>Temporal penalty</th><th>Overall dark figure</th>" *
+                    "<th>Recent dark figure</th>" *
+                    "<th>Dark-figure status</th><th>Stage status</th>" *
                     "</tr></thead><tbody>")
         write(io, String(take!(table_rows)))
         println(io, "</tbody></table></div>")
-        println(io, "<p><a href=\"partial_candidate_summary.csv\">Download candidate summary CSV</a></p></section>")
+        println(io, "<p><a href=\"partial_candidate_summary.csv\">Candidate summary CSV</a> · " *
+                    "<a href=\"inputs/$(prefix)_candidate_scores.csv\">Candidate scores CSV</a></p></section>")
         println(io, graph_section)
+        println(io, "<section><h2>Screening dark-figure statistics</h2>")
+        println(io, "<p>Summary of saved evaluations under the sibling <code>screen/</code> directory. " *
+                    "The CSV has one row per evaluation, including its recent ratio and source path. " *
+                    "<a href=\"inputs/$(prefix)_screen_dark_figure.csv\">Download values CSV</a>.</p>")
+        println(io, screen_dark_section, "</section>")
+        println(io, "<section><h2>Household attack rate</h2>")
+        println(io, "<p>These are saved screening/grid metrics, not rates inferred from household-attributed daily infections. " *
+                    "The model’s definition uses single-introduction household outbreaks and 14-day follow-up. " *
+                    "<a href=\"inputs/$(prefix)_household_attack_rates.csv\">Download values CSV</a>.</p>")
+        println(io, attack_section, "</section>")
+        println(io, "<section><h2>Strain-specific statistics</h2>")
+        println(io, "<p>Cumulative per-strain detections and deaths for each selected representative trajectory. " *
+                    "No strain curves are plotted. <a href=\"inputs/$(prefix)_strain_statistics.csv\">Download values CSV</a>.</p>")
+        println(io, strain_section, "</section>")
         println(io, "<section><h2>Best interactive trajectory per horizon</h2><div class=\"grid\">")
         write(io, String(take!(cards)))
         println(io, "</div></section></body></html>")
@@ -608,7 +922,11 @@ function refresh_report(args)
 
     profile = TOML.parsefile(options["profile"])
     horizons = candidate_horizons(run_dir)
-    isempty(horizons) && error("No day_<horizon>_seed_* candidate directories found in $run_dir")
+    isempty(horizons) && error(
+        "No candidates found in $run_dir. Expected day_<horizon>_seed_* directories or " *
+        "SLURM output under fit/slurm_day_<horizon>_round_*/candidate_*; for a fit run, " *
+        "set --run-dir to its fit/ directory.",
+    )
     candidates_by_horizon = Dict(
         horizon => candidate_scores(run_dir, horizon, profile)
         for horizon in horizons
@@ -636,6 +954,21 @@ function refresh_report(args)
     write_candidate_scores_csv(
         joinpath(inputs_dir, "$(prefix)_candidate_scores.csv"),
         candidates_by_horizon,
+    )
+    attack_rate_rows = saved_household_attack_rates(run_dir)
+    screen_dark_rows = saved_screen_dark_figures(run_dir)
+    write_screen_dark_figure_csv(
+        joinpath(inputs_dir, "$(prefix)_screen_dark_figure.csv"),
+        screen_dark_rows,
+    )
+    write_household_attack_rates_csv(
+        joinpath(inputs_dir, "$(prefix)_household_attack_rates.csv"),
+        attack_rate_rows,
+    )
+    strain_rows = isempty(stable_horizons) ? NamedTuple[] :
+        selected_strain_statistics(selected, stable_horizons)
+    write_strain_statistics_csv(
+        joinpath(inputs_dir, "$(prefix)_strain_statistics.csv"), strain_rows,
     )
     mktempdir() do gt_alias_dir
         gt_signature = prepare_gt_alias(options["gt-dir"], gt_alias_dir)
@@ -687,7 +1020,8 @@ function refresh_report(args)
     latest_checkpoint = isempty(checkpoints) ? nothing : maximum(checkpoints)
     write_report_html(
         joinpath(output_dir, "index.html"), options, rows,
-        stable_horizons, prefix, latest_checkpoint; include_png=include_png,
+        stable_horizons, prefix, latest_checkpoint;
+        strain_rows, attack_rate_rows, screen_dark_rows, include_png=include_png,
     )
     latest = last(rows)
     println("Report: ", joinpath(output_dir, "index.html"))

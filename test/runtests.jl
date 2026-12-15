@@ -30,6 +30,29 @@ function write_gt_fixture(gt_dir)
     gt_series
 end
 
+function write_report_trajectory(path)
+    jldopen(path, "w") do file
+        group = JLD2.Group(file, "1")
+        for (key, values) in (
+            ("daily_infections", [10, 11, 12]),
+            ("daily_detections", [2, 3, 4]),
+            ("daily_deaths", [0, 1, 0]),
+            ("daily_hospitalizations", [1, 1, 2]),
+        )
+            group[key] = values
+        end
+        for (index, (age_key, _)) in enumerate(AGE_BANDS)
+            group["daily_age_$(age_key)_detections"] = fill(index, 3)
+            group["daily_age_$(age_key)_deaths"] = fill(index - 1, 3)
+        end
+        for (key, _, _) in CONTACT_SERIES
+            group["daily_$(key)"] = fill(1, 3)
+        end
+        group["daily_variant_detections_chinese"] = [1, 2, 3]
+        group["daily_variant_deaths_chinese"] = [0, 1, 0]
+    end
+end
+
 @testset "Grid dark-figure visualization" begin
     mktempdir() do dir
         horizon = 10
@@ -367,7 +390,10 @@ end
         @test options["run-dir"] == run_dir
         @test options["output-dir"] == joinpath(dir, "report")
         @test RunReport.candidate_horizons(run_dir) == [10, 20]
-        stable = [(run="day_10_seed_complete",)]
+        stable = [(
+            run="day_10_seed_complete",
+            replicate_runs=["day_10_seed_complete"],
+        )]
         counts = RunReport.candidate_counts(run_dir, 10, stable)
         @test counts.completed == 1
         @test counts.failed == 1
@@ -375,6 +401,21 @@ end
         @test RunReport.stage_status(run_dir, 10, counts) ==
             "in progress; 1 completed, 1 failed, 1 unfinished"
         @test RunReport.temporal_penalty(Dict(), 10, Dict()) == 0.0
+
+        slurm_batch = joinpath(run_dir, "slurm_day_30_round_1_test")
+        complete_replicate = joinpath(slurm_batch, "candidate_0001_replicate_001_seed_101")
+        failed_replicate = joinpath(slurm_batch, "candidate_0001_replicate_002_seed_202")
+        mkpath(complete_replicate)
+        mkpath(failed_replicate)
+        write(joinpath(complete_replicate, "evaluation.json"),
+              "{\"status\":\"completed\",\"score\":0.5}")
+        write(joinpath(complete_replicate, "output_daily.jld2"), "fixture")
+        write(joinpath(failed_replicate, "evaluation.json"),
+              "{\"status\":\"failed\"}")
+        @test RunReport.candidate_horizons(run_dir) == [10, 20, 30]
+        @test RunReport.candidate_directories(run_dir, 30) ==
+            [joinpath("slurm_day_30_round_1_test", "candidate_0001_replicate_001_seed_101"),
+             joinpath("slurm_day_30_round_1_test", "candidate_0001_replicate_002_seed_202")]
 
         write(joinpath(gt_dir, "daily_age_total_detections.csv"), "day,value\n1,999\n")
         write(joinpath(gt_dir, "daily_age_total_deaths.csv"), "day,value\n1,777\n")
@@ -390,29 +431,76 @@ end
         end
 
         no_png_run_dir = joinpath(dir, "no-png-run")
-        candidate_dir = joinpath(no_png_run_dir, "day_3_seed_complete")
-        mkpath(candidate_dir)
-        write(joinpath(candidate_dir, "evaluation.json"),
-              "{\"status\":\"completed\",\"score\":0.4}")
-        write(joinpath(candidate_dir, "config_candidate.json"), "{}")
-        jldopen(joinpath(candidate_dir, "output_daily.jld2"), "w") do file
-            group = JLD2.Group(file, "1")
-            for (key, values) in (
-                ("daily_infections", [10, 11, 12]),
-                ("daily_detections", [2, 3, 4]),
-                ("daily_deaths", [0, 1, 0]),
-                ("daily_hospitalizations", [1, 1, 2]),
-            )
-                group[key] = values
-            end
-            for (index, (age_key, _)) in enumerate(AGE_BANDS)
-                group["daily_age_$(age_key)_detections"] = fill(index, 3)
-                group["daily_age_$(age_key)_deaths"] = fill(index - 1, 3)
-            end
-            for (key, _, _) in CONTACT_SERIES
-                group["daily_$(key)"] = fill(1, 3)
+        slurm_batch = joinpath(no_png_run_dir, "slurm_day_3_round_1_test")
+        grouped_scores = Dict(
+            "candidate_0001" => [0.2, 0.4, 0.6],
+            "candidate_0002" => [0.35, 0.35, 0.35],
+        )
+        for (candidate_name, scores) in grouped_scores
+            for (replicate, score) in enumerate(scores)
+                candidate_dir = joinpath(
+                    slurm_batch,
+                    "$(candidate_name)_replicate_$(lpad(replicate, 3, '0'))_seed_$(100 + replicate)",
+                )
+                mkpath(candidate_dir)
+                open(joinpath(candidate_dir, "evaluation.json"), "w") do io
+                    JSON.print(io, Dict(
+                        "status" => "completed",
+                        "score" => score,
+                        "dark_figure" => Dict(
+                            "ratio" => score * 10,
+                            "recent" => Dict("ratio" => score * 8),
+                        ),
+                    ))
+                end
+                write(joinpath(candidate_dir, "config_candidate.json"), "{}")
+                write_report_trajectory(joinpath(candidate_dir, "output_daily.jld2"))
             end
         end
+        @test RunReport.candidate_horizons(no_png_run_dir) == [3]
+        scored_candidates = RunReport.candidate_scores(
+            no_png_run_dir, 3, Dict("temporal_constraints" => Dict()),
+        )
+        @test length(scored_candidates) == 2
+        @test RunReport.best_run(scored_candidates, 3).data_score == 0.35
+        @test RunReport.best_run(scored_candidates, 3).completed_replicates == 3
+        @test RunReport.best_run(scored_candidates, 3).run ==
+            joinpath("slurm_day_3_round_1_test",
+                     "candidate_0002_replicate_001_seed_101")
+        @test RunReport.best_run(scored_candidates, 3).dark_figure == 3.5
+        @test RunReport.best_run(scored_candidates, 3).recent_dark_figure == 2.8
+        @test RunReport.best_run(scored_candidates, 3).dark_figure_status ==
+            "within target"
+        open(joinpath(dir, "screen_result.json"), "w") do io
+            JSON.print(io, Dict("evaluations" => [
+                Dict("metrics" => Dict("attack_rate" => 0.25)),
+            ]))
+        end
+        screen_evaluation_dir = joinpath(dir, "screen", "day_3")
+        mkpath(screen_evaluation_dir)
+        open(joinpath(screen_evaluation_dir, "evaluation.json"), "w") do io
+            JSON.print(io, Dict("dark_figure" => Dict(
+                "ratio" => 3.1,
+                "status" => "within_target",
+                "infections" => 31,
+                "detections" => 10,
+                "recent" => Dict("ratio" => 2.9, "status" => "available"),
+            )))
+        end
+        attack_rates = RunReport.saved_household_attack_rates(no_png_run_dir)
+        @test length(attack_rates) == 1
+        @test only(attack_rates).attack_rate == 0.25
+        screen_dark_rows = RunReport.saved_screen_dark_figures(no_png_run_dir)
+        @test length(screen_dark_rows) == 1
+        @test only(screen_dark_rows).ratio == 3.1
+        @test only(screen_dark_rows).recent_ratio == 2.9
+        strain_rows = RunReport.selected_strain_statistics(
+            Dict(3 => RunReport.best_run(scored_candidates, 3)), [3],
+        )
+        @test length(strain_rows) == 1
+        @test only(strain_rows).strain == "chinese"
+        @test only(strain_rows).detections == 6
+        @test only(strain_rows).deaths == 1
         no_png_report_dir = joinpath(dir, "no-png-report")
         no_png_options = RunReport.parse_report_arguments([
             "--run-dir", no_png_run_dir,
@@ -448,5 +536,22 @@ end
         no_png_index = read(joinpath(no_png_report_dir, "index.html"), String)
         @test occursin("no-png-run_best_detections_vs_gt.svg", no_png_index)
         @test !occursin("no-png-run_best_detections_vs_gt.png", no_png_index)
+        @test occursin("candidate_0002_replicate_001_seed_101", no_png_index)
+        @test occursin("Dark figure", no_png_index)
+        @test occursin("3.5000", no_png_index)
+        @test occursin("Recent dark figure", no_png_index)
+        @test occursin("2.8000", no_png_index)
+        @test occursin("Household attack rate", no_png_index)
+        @test occursin("0.250000", no_png_index)
+        @test occursin("Screening dark-figure statistics", no_png_index)
+        @test occursin("3.1000", no_png_index)
+        @test occursin("2.9000", no_png_index)
+        @test occursin("Strain-specific statistics", no_png_index)
+        @test isfile(joinpath(no_png_report_dir, "inputs", "no-png-run_screen_dark_figure.csv"))
+        strain_csv = joinpath(no_png_report_dir, "inputs", "no-png-run_strain_statistics.csv")
+        @test occursin("\"chinese\",\"6\",\"1\"", read(strain_csv, String))
+        @test isfile(joinpath(no_png_report_dir, "inputs", "no-png-run_household_attack_rates.csv"))
+        @test occursin("dark_figure,recent_dark_figure,dark_figure_status",
+                       read(joinpath(no_png_report_dir, "partial_candidate_summary.csv"), String))
     end
 end

@@ -124,10 +124,29 @@ Change the profile path if the setup uses a differently named TOML file. Rerun
 the same command as the SLURM run saves more candidates. The script summarizes
 completed `day_<horizon>_seed_*` directories, selects each horizon's best
 candidate by profile score plus temporal penalty, and shows unfinished stages
-as in progress. A best completed output from a stage without a checkpoint is
-marked provisional. `daily_age_total_detections.csv` and
+as in progress. It supports both `day_<horizon>_seed_*` output directories and
+SLURM runs under `fit/slurm_day_<horizon>_round_*/candidate_*`. For SLURM
+candidate groups with multiple replicates, it ranks by the median score of
+completed replicates and displays the replicate closest to that median. A best
+completed output from a stage without a checkpoint is marked provisional.
+`daily_age_total_detections.csv` and
 `daily_age_total_deaths.csv` are preferred for aggregate GT overlays when
-present. The report omits all `daily_variant_*` series.
+present. The report omits `daily_variant_*` curves from charts and dashboards,
+but includes per-strain cumulative detection and death totals for each
+selected representative trajectory, in the report table and
+`inputs/<fit>_strain_statistics.csv`. Dark figure comes from each saved
+`evaluation.json`; SLURM candidate groups show median overall and recent ratios
+across completed replicates, with the 2.5–4.0 target status applied to the
+overall ratio. The report also summarizes median overall and recent ratios from
+saved `screen/day_<horizon>/**/evaluation.json` files; its companion CSV retains
+one row per screening evaluation.
+
+Household attack rates are read from saved screening/grid JSON files beside the
+fit directory, including `screen_result.json` and JSON files under `screen/`.
+They are shown as screening metrics, not as fit-trajectory rates. The model's
+measure uses single-introduction household outbreaks with 14-day follow-up.
+If those saved values are absent, the report says so rather than estimating the
+rate from daily household attribution.
 
 Unchanged trajectory dashboards are reused on later refreshes; changed best
 candidates and new horizons are rendered. The summary table, overview figures,
