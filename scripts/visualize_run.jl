@@ -17,6 +17,7 @@ const AGE_BANDS = [
 
 const AGE_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
 const EVENT_COLORS = ["#147d92", "#e19a28", "#ba4a4a", "#7357a6"]
+const VARIANT_COLORS = ["#2b6cb0", "#d97706", "#25855a", "#b83252", "#7654a3", "#07838f"]
 const CONTACT_SERIES = [
     ("householdcontact", "Household (approx.)", "#c65d2e"),
     ("schoolcontact", "School", "#167d9a"),
@@ -30,8 +31,8 @@ const CONTACT_SERIES = [
 function usage()
     println("""
     Usage:
-      julia --project=. scripts/visualize_run.jl RUN_DIR [--output-dir DIR] [--trajectory-id N] [--gt-dir DIR]
-      julia --project=. scripts/visualize_run.jl OUTPUT_DAILY.jld2 [--output-dir DIR] [--trajectory-id N] [--gt-dir DIR]
+      julia --project=. scripts/visualize_run.jl RUN_DIR [--output-dir DIR] [--trajectory-id N] [--gt-dir DIR] [--exclude-variants]
+      julia --project=. scripts/visualize_run.jl OUTPUT_DAILY.jld2 [--output-dir DIR] [--trajectory-id N] [--gt-dir DIR] [--exclude-variants]
 
     RUN_DIR must contain output_daily.jld2. Ground-truth overlays are loaded
     from the project's gt/ directory by default.
@@ -89,6 +90,7 @@ function parse_arguments(args)
     output_dir = nothing
     gt_dir = DEFAULT_GT_DIR
     trajectory_id = 1
+    include_variants = true
     i = 2
     while i <= length(args)
         if args[i] == "--output-dir" && i < length(args)
@@ -98,6 +100,9 @@ function parse_arguments(args)
             trajectory_id = parse(Int, args[i + 1])
             trajectory_id > 0 || error("--trajectory-id must be a positive integer")
             i += 2
+        elseif args[i] == "--exclude-variants"
+            include_variants = false
+            i += 1
         elseif args[i] == "--gt-dir" && i < length(args)
             gt_dir = abspath(args[i + 1])
             i += 2
@@ -113,7 +118,7 @@ function parse_arguments(args)
     run_name = isdir(input) ? basename(input) : basename(dirname(input))
     output_dir === nothing && (output_dir = joinpath(dirname(input_file), "visualizations"))
     (input_file=input_file, output_dir=output_dir, trajectory_id=trajectory_id,
-     run_name=run_name, gt_dir=gt_dir)
+     run_name=run_name, gt_dir=gt_dir, include_variants=include_variants)
 end
 
 function required_series(group, key)
@@ -125,7 +130,16 @@ function required_series(group, key)
     result
 end
 
-function read_trajectory(path, trajectory_id)
+function load_variant_series!(series, group)
+    for key in keys(group)
+        name = String(key)
+        startswith(name, "daily_variant_") || continue
+        series[name] = required_series(group, name)
+    end
+    series
+end
+
+function read_trajectory(path, trajectory_id; include_variants=true)
     jldopen(path, "r") do file
         trajectory_key = string(trajectory_id)
         haskey(file, trajectory_key) || error("Trajectory '$trajectory_key' not found in $path")
@@ -145,8 +159,18 @@ function read_trajectory(path, trajectory_id)
             key = "daily_$(contact_key)"
             haskey(group, key) && (series[key] = required_series(group, key))
         end
+        include_variants && load_variant_series!(series, group)
         haskey(series, "daily_householdcontact") ||
             error("Trajectory is missing 'daily_householdcontact'; household attribution cannot be read")
+
+        variant_path = joinpath(dirname(path), "strain_daily.jld2")
+        if include_variants && isfile(variant_path)
+            jldopen(variant_path, "r") do variant_file
+                haskey(variant_file, trajectory_key) ||
+                    error("Strain output is missing trajectory '$trajectory_key' in $variant_path")
+                load_variant_series!(series, variant_file[trajectory_key])
+            end
+        end
 
         lengths = length.(values(series))
         all(==(first(lengths)), lengths) ||
@@ -299,6 +323,22 @@ function age_group_lines(series, ground_truth, event, days; smooth=true)
     lines
 end
 
+function variant_series_keys(series, event)
+    prefix = "daily_variant_$(event)_"
+    sort!([key for key in keys(series) if startswith(key, prefix)])
+end
+
+function variant_lines(series, event; smooth=true)
+    keys = variant_series_keys(series, event)
+    [
+        (label=uppercasefirst(replace(key, "daily_variant_$(event)_" => "")),
+         color=VARIANT_COLORS[mod1(index, length(VARIANT_COLORS))],
+         values=smooth ? trailing_mean(series[key]) : series[key],
+         dash="")
+        for (index, key) in enumerate(keys)
+    ]
+end
+
 function dashboard_style()
     """text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#263238}.title{font-size:27px;font-weight:700}.subtitle{font-size:14px;fill:#5d6970}.metric{font-size:22px;font-weight:700}.metric-label{font-size:12px;fill:#5d6970}.panel-title{font-size:16px;font-weight:650}.legend{font-size:11px}.tick{font-size:11px;fill:#5d6970}.grid{stroke:#e5e9ec;stroke-width:1}.axis{stroke:#667781;stroke-width:1}.legend-toggle{cursor:pointer}.crosshair{stroke:#34495e;stroke-width:1;stroke-dasharray:4 4}.plot-hit-area{cursor:crosshair}"""
 end
@@ -313,7 +353,10 @@ function draw_dashboard(path, series, run_name, trajectory_id;
     household_share = total_infections == 0 ? 0.0 : household / total_infections
     start_date, end_date = calendar_date(1), calendar_date(days)
 
-    width, height = 1280, 1470
+    variant_detection_lines = variant_lines(series, "detections")
+    variant_death_lines = variant_lines(series, "deaths")
+    has_variant_data = !isempty(variant_detection_lines) || !isempty(variant_death_lines)
+    width, height = 1280, has_variant_data ? 1870 : 1470
     open(path, "w") do io
         println(io, """<svg xmlns="http://www.w3.org/2000/svg" class="dashboard-svg" data-start-date="$(start_date)" width="$width" height="$height" viewBox="0 0 $width $height">""")
         println(io, """<rect width="100%" height="100%" fill="#f5f7f8"/>""")
@@ -353,9 +396,20 @@ function draw_dashboard(path, series, run_name, trajectory_id;
         ]
         draw_panel(io, 655, 610, 585, 380, "Infections by contact setting (7-day average)",
             contact_lines; y_label="Attributed infections", panel_id="contact-setting")
-        draw_panel(io, 40, 1010, 1200, 380, "Cumulative epidemic outcomes",
+        if has_variant_data
+            isempty(variant_detection_lines) ||
+                draw_panel(io, 40, 1010, 585, 380, "Detections by strain (7-day average)",
+                    variant_detection_lines; panel_id="strain-detections")
+            isempty(variant_death_lines) ||
+                draw_panel(io, 655, 1010, 585, 380, "Deaths by strain (7-day average)",
+                    variant_death_lines; panel_id="strain-deaths")
+        end
+        cumulative_y = has_variant_data ? 1410 : 1010
+        draw_panel(io, 40, cumulative_y, 1200, 380, "Cumulative epidemic outcomes",
             cumulative_lines(series, ground_truth); y_label="Cumulative people", panel_id="cumulative-outcomes")
-        println(io, """<text x="40" y="1430" class="subtitle">Contact setting is the simulator's transmission-tree attribution; household estimates are approximate and potentially biased.</text>""")
+        note = "Contact setting is the simulator's transmission-tree attribution; household estimates are approximate and potentially biased."
+        has_variant_data && (note *= " Strain panels have no strain-specific ground truth.")
+        println(io, """<text x="40" y="$(height-40)" class="subtitle">$(note)</text>""")
         println(io, """</svg>""")
     end
     (infections=total_infections, detections=total_detections, deaths=total_deaths,
@@ -372,13 +426,21 @@ function figure_definitions(series; ground_truth=Dict{String,Vector{Float64}}())
         (label=label, color=color, values=trailing_mean(series["daily_$(key)"]), dash="")
         for (key, label, color) in CONTACT_SERIES if haskey(series, "daily_$(key)")
     ]
-    [
+    figures = [
         ("daily_epidemic_outcomes", "Daily epidemic outcomes (7-day average)", daily_lines, "People per day"),
         ("age_group_detections", "Detections by age group (7-day average)", detection_lines, "Detections per day"),
         ("age_group_deaths", "Deaths by age group (7-day average)", death_lines, "Deaths per day"),
         ("contact_setting_infections", "Infections by attributed contact setting (7-day average)", contact_lines, "Attributed infections per day"),
-        ("cumulative_outcomes", "Cumulative epidemic outcomes", cumulative_lines(series, ground_truth), "Cumulative people"),
     ]
+    variant_detections = variant_lines(series, "detections")
+    variant_deaths = variant_lines(series, "deaths")
+    isempty(variant_detections) ||
+        push!(figures, ("strain_detections", "Detections by strain (7-day average)", variant_detections, "Detections per day"))
+    isempty(variant_deaths) ||
+        push!(figures, ("strain_deaths", "Deaths by strain (7-day average)", variant_deaths, "Deaths per day"))
+    push!(figures, ("cumulative_outcomes", "Cumulative epidemic outcomes",
+                    cumulative_lines(series, ground_truth), "Cumulative people"))
+    figures
 end
 
 function write_figure_svg(path, title, lines, y_label, panel_id)
@@ -545,7 +607,7 @@ const INTERACTIVE_SCRIPT = raw"""
 })();
 """
 
-function write_interactive_html(path, svg_path, png_paths)
+function write_interactive_html(path, svg_path, png_paths; analysis_reports=NamedTuple[])
     svg_content = read(svg_path, String)
     open(path, "w") do io
         println(io, """<!doctype html>
@@ -564,6 +626,12 @@ button,a{font:inherit;padding:7px 11px;border:1px solid #c8d0dc;border-radius:6p
 .dashboard-svg.dragging{cursor:grabbing}
 .legend-toggle:hover{text-decoration:underline}
 .legend-toggle.disabled{opacity:.3}
+.report-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(400px,1fr));gap:14px}
+.report-card{min-width:0;border:1px solid #dce3e7;border-radius:8px;padding:12px}
+.report-card h3{font-size:16px;margin:0 0 10px}
+.report-card img{display:block;width:100%;height:auto}
+.report-links{margin-top:8px;color:#5d6970}
+@media(max-width:600px){.report-grid{grid-template-columns:1fr}}
 #tooltip{display:none;position:fixed;z-index:5;pointer-events:none;white-space:pre;background:#172033;color:#fff;padding:9px 11px;border-radius:6px;font:12px/1.45 ui-monospace,monospace;box-shadow:0 2px 8px #17203333}
 </style>
 </head>
@@ -578,7 +646,9 @@ button,a{font:inherit;padding:7px 11px;border:1px solid #c8d0dc;border-radius:6p
 <div class="card">""")
         print(io, svg_content)
         println(io, """</div>
-<div class="card toolbar"><strong>PNG figures:</strong>""")
+""")
+        write_run_analysis_section(io, path, analysis_reports)
+        println(io, """<div class="card toolbar"><strong>PNG figures:</strong>""")
         for png_path in png_paths
             name = basename(png_path)
             println(io, """<a href="$(xml_escape(name))" download="$(xml_escape(name))">$(xml_escape(name))</a>""")
@@ -593,15 +663,83 @@ $(INTERACTIVE_SCRIPT)
     end
 end
 
+function is_run_report_png(filename)
+    endswith(filename, "_fitness_by_horizon.png") ||
+    endswith(filename, "_score_evolution.png") ||
+    occursin(r"_best_[0-9]+(?:_[0-9]+)*_vs_gt\.png$", filename)
+end
+
+function run_report_title(filename)
+    if endswith(filename, "_fitness_by_horizon.png")
+        return "Candidate fitness by horizon"
+    elseif endswith(filename, "_score_evolution.png")
+        return "Optimization score evolution"
+    end
+    horizons = match(r"_best_([0-9]+(?:_[0-9]+)*)_vs_gt\.png$", filename)
+    horizons === nothing && return splitext(filename)[1]
+    "Best runs at horizons $(replace(horizons.captures[1], "_" => ", ")) days vs ground truth"
+end
+
+function find_run_analysis_reports(input_file)
+    input_dir = dirname(input_file)
+    candidates = unique([input_dir, dirname(input_dir)])
+    for directory in candidates
+        isdir(directory) || continue
+        images = sort(filter(is_run_report_png, readdir(directory)))
+        isempty(images) && continue
+        reports = NamedTuple[]
+        for image in images
+            stem = splitext(image)[1]
+            svg_path = joinpath(directory, stem * ".svg")
+            csv_name = endswith(stem, "_vs_gt") ? stem * "_daily.csv" : stem * ".csv"
+            csv_path = joinpath(directory, csv_name)
+            push!(reports, (
+                title=run_report_title(image),
+                png_path=joinpath(directory, image),
+                svg_path=isfile(svg_path) ? svg_path : nothing,
+                csv_path=isfile(csv_path) ? csv_path : nothing,
+            ))
+        end
+        return reports
+    end
+    NamedTuple[]
+end
+
+function relative_html_path(target_path, html_path)
+    replace(relpath(target_path, dirname(html_path)), "\\" => "/")
+end
+
+function write_run_analysis_section(io, html_path, reports)
+    isempty(reports) && return
+    println(io, """<section class="card"><h2>Run analysis reports</h2><div class="report-grid">""")
+    for report in reports
+        png_href = xml_escape(relative_html_path(report.png_path, html_path))
+        println(io, """<article class="report-card"><h3>$(xml_escape(report.title))</h3>""")
+        println(io, """<a href="$png_href" target="_blank" rel="noopener"><img src="$png_href" alt="$(xml_escape(report.title))"></a>""")
+        print(io, """<nav class="report-links"><a href="$png_href" target="_blank" rel="noopener">PNG</a>""")
+        if report.svg_path !== nothing
+            svg_href = xml_escape(relative_html_path(report.svg_path, html_path))
+            print(io, """ · <a href="$svg_href" target="_blank" rel="noopener">SVG</a>""")
+        end
+        if report.csv_path !== nothing
+            csv_href = xml_escape(relative_html_path(report.csv_path, html_path))
+            print(io, """ · <a href="$csv_href" download>CSV data</a>""")
+        end
+        println(io, "</nav></article>")
+    end
+    println(io, "</div></section>")
+end
+
 csv_escape(value) = "\"" * replace(string(value), "\"" => "\"\"") * "\""
 
 function write_daily_csv(path, series; ground_truth=Dict{String,Vector{Float64}}())
     days = length(series["daily_infections"])
     age_columns = ["daily_age_$(band[1])_$(event)" for event in ("detections", "deaths") for band in AGE_BANDS]
     contact_columns = ["daily_$(key)" for (key, _, _) in CONTACT_SERIES if haskey(series, "daily_$(key)")]
+    variant_columns = sort!([key for key in keys(series) if startswith(key, "daily_variant_")])
     value_columns = vcat(
         ["daily_infections", "daily_detections", "daily_deaths", "daily_hospitalizations"],
-        age_columns, contact_columns)
+        age_columns, contact_columns, variant_columns)
     gt_keys = vcat(
         ["daily_detections", "daily_deaths", "daily_hospitalizations"],
         ["daily_age_$(age_key)_$(event)" for event in ("detections", "deaths") for (age_key, _) in AGE_BANDS])
@@ -642,7 +780,8 @@ end
 
 function main(args)
     options = parse_arguments(args)
-    series = read_trajectory(options.input_file, options.trajectory_id)
+    series = read_trajectory(options.input_file, options.trajectory_id;
+                             include_variants=options.include_variants)
     ground_truth = read_ground_truth_data(options.gt_dir)
     mkpath(options.output_dir)
     dashboard_svg = joinpath(options.output_dir, "trajectory_dashboard.svg")
@@ -658,7 +797,9 @@ function main(args)
         push!(svg_paths, figure_svg)
     end
     png_paths = write_pngs(svg_paths)
-    write_interactive_html(dashboard_html, dashboard_svg, png_paths)
+    analysis_reports = find_run_analysis_reports(options.input_file)
+    write_interactive_html(dashboard_html, dashboard_svg, png_paths;
+                           analysis_reports=analysis_reports)
     write_daily_csv(daily_csv, series; ground_truth=ground_truth)
     write_summary_csv(summary_csv, stats, options.run_name, options.trajectory_id)
     println("Interactive dashboard: $dashboard_html")
@@ -669,6 +810,7 @@ function main(args)
     println("Daily data: $daily_csv")
     println("Summary: $summary_csv")
     println("Ground truth: $(options.gt_dir)")
+    println("Run analysis reports: $(length(analysis_reports))")
     println("Household-attributed infections (approx.): $(stats.household_infections) / $(stats.infections) ($( @sprintf("%.1f", stats.household_share * 100))%)")
 end
 

@@ -93,6 +93,85 @@ The `gt/` directory also retains its school-specific source files; these are
 not overlaid on contact-setting infections because those measures are not
 directly equivalent.
 
+## Optimizer report figures
+
+When the input run directory (or its parent) contains optimizer report files,
+the HTML dashboard adds a **Run analysis reports** section. It previews
+`*_fitness_by_horizon.png`, `*_score_evolution.png`, and
+`*_best_<horizons>_vs_gt.png` files, with links to matching SVGs and CSVs when
+available. Keep the report files beside the run directory so the dashboard's
+relative links work. Reports are discovered when the dashboard is generated;
+regenerate it after an active run produces its reports to include new files.
+
+## Refresh a live optimizer run report
+
+Use the standalone Julia 1.7.0 script to build or refresh a report from saved
+candidate outputs. It does not launch simulations or modify the run directory.
+For a run in the sibling `MocosSimTemporalAdjustment` repository:
+
+```sh
+RUNS=../MocosSimTemporalAdjustment
+"$JULIA" --project=. scripts/refresh_run_report.jl \
+  --run-dir "$RUNS/runs/dec14" \
+  --profile "$RUNS/experiments/dec14.toml" \
+  --gt-dir "$RUNS/gt" \
+  --output-dir partial-results/dec14 \
+  --title "Dec 14 run"
+```
+
+Change the profile path if the setup uses a differently named TOML file. Rerun
+the same command as the SLURM run saves more candidates. The script summarizes
+completed `day_<horizon>_seed_*` directories, selects each horizon's best
+candidate by profile score plus temporal penalty, and shows unfinished stages
+as in progress. A best completed output from a stage without a checkpoint is
+marked provisional. `daily_age_total_detections.csv` and
+`daily_age_total_deaths.csv` are preferred for aggregate GT overlays when
+present. The report omits all `daily_variant_*` series.
+
+Unchanged trajectory dashboards are reused on later refreshes; changed best
+candidates and new horizons are rendered. The summary table, overview figures,
+and HTML index are updated each time. Pass `--force` to regenerate all
+dashboards. Output includes `index.html`, `partial_candidate_summary.csv`,
+overview SVG/PNG figures, and an interactive dashboard per horizon with a
+usable completed output. The report output directory must be outside the
+source run directory. PNG export requires `rsvg-convert`.
+
+## Grid dark-figure report
+
+Create a comparison and daily timeline from a grid-warmup result:
+
+```sh
+"$JULIA" --project=. scripts/visualize_grid_dark_figure.jl \
+  /path/to/grid_result.json
+```
+
+You can pass the grid run directory instead of the JSON file, or set
+`--output-dir DIR`. By default, outputs go to
+`GRID_RUN_DIR/dark_figure_visualization/`:
+
+- `dark_figure_report.html`: parameter scatter plus an interactive timeline.
+- `dark_figure_by_parameters.svg` and `.png`: dark figure versus
+  `mild_detection_prob`, colored by `age_coupling_param`, with the 2–4
+  warmup band. Hover points for attack rate, detections, deaths, and band
+  status.
+- `dark_figure_timeline.svg` and `.png`: the default selected candidate's
+  trailing-seven-day ratio.
+- `dark_figure_candidates.csv`: one row per complete evaluation.
+- `dark_figure_timeline.csv`: daily episode and detection counts, plus
+  cumulative and trailing-seven-day ratio-of-sums for every complete
+  evaluation.
+
+The timeline can switch between cumulative and trailing-seven-day windows.
+Day `d` covers `[d−1,d)`. A ratio is blank wherever its window has zero
+detections; infection and detection dates are separate, so short-window
+ratios reflect timing as well as ascertainment. Daily infection episodes are
+read from `grid_metrics.json` when present, otherwise from the matching
+`output_daily.jld2`; their sum must match the forest-derived infection total
+in `grid_metrics.json`. Both infection episodes and reinfections are included.
+
+Ground truth supplies observed detections and deaths but no independent
+total-infection estimate, so the report does not plot a GT dark figure.
+
 ## Age groups and household attribution
 
 Age-specific detections and deaths use the age bands present in the simulator's

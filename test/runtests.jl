@@ -1,7 +1,10 @@
 using Test
 using JLD2
+using JSON
 
 include(joinpath(@__DIR__, "..", "scripts", "visualize_run.jl"))
+include(joinpath(@__DIR__, "..", "scripts", "visualize_grid_dark_figure.jl"))
+include(joinpath(@__DIR__, "..", "scripts", "refresh_run_report.jl"))
 
 function write_gt_fixture(gt_dir)
     mkpath(gt_dir)
@@ -25,6 +28,156 @@ function write_gt_fixture(gt_dir)
         end
     end
     gt_series
+end
+
+@testset "Grid dark-figure visualization" begin
+    mktempdir() do dir
+        horizon = 10
+        function write_candidate(run_name, infections, detections, deaths, mild, age;
+                                 export_infections_in_metrics=false)
+            candidate_dir = joinpath(dir, run_name)
+            mkpath(candidate_dir)
+            config_path = joinpath(candidate_dir, "config_candidate.json")
+            write(config_path, "{}")
+            metrics = Dict{String,Any}(
+                "horizon" => horizon,
+                "infections" => sum(infections),
+                "detections" => detections,
+                "deaths" => deaths,
+            )
+            export_infections_in_metrics && (metrics["infection_episodes"] = infections)
+            open(joinpath(candidate_dir, "grid_metrics.json"), "w") do io
+                JSON.print(io, metrics)
+            end
+            if !export_infections_in_metrics
+                jldopen(joinpath(candidate_dir, "output_daily.jld2"), "w") do file
+                    group = JLD2.Group(file, "1")
+                    group["daily_infections"] = infections
+                end
+            end
+            detection_total, death_total = sum(detections), sum(deaths)
+            ratio = sum(infections) / detection_total
+            Dict{String,Any}(
+                "round" => 1,
+                "values" => Dict("mild_detection_prob" => mild, "age_coupling_param" => age),
+                "score" => ratio,
+                "config_path" => config_path,
+                "metrics" => Dict(
+                    "dark_figure" => ratio,
+                    "dark_figure_in_band" => 2 <= ratio <= 4,
+                    "attack_rate" => 0.25,
+                    "cumulative" => Dict("detections" => detection_total, "deaths" => death_total),
+                ),
+            )
+        end
+
+        first_infections = collect(1:horizon)
+        first_detections = [1; zeros(Int, horizon - 2); 1]
+        first_deaths = [0, 0, 1, 0, 0, 0, 0, 0, 0, 1]
+        second_infections = fill(2, horizon)
+        second_detections = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+        second_deaths = zeros(Int, horizon)
+        evaluations = [
+            write_candidate("day_10_seed_a", first_infections, first_detections,
+                            first_deaths, 0.15, 0.4),
+            write_candidate("day_10_seed_b", second_infections, second_detections,
+                            second_deaths, 0.25, 0.8; export_infections_in_metrics=true),
+        ]
+        grid_result = joinpath(dir, "grid_result.json")
+        open(grid_result, "w") do io
+            JSON.print(io, Dict(
+                "horizon" => horizon,
+                "dark_figure_band" => [2.0, 4.0],
+                "evaluations" => evaluations,
+            ))
+        end
+
+        rows, parsed_horizon, band, skipped =
+            GridDarkFigureVisualization.read_grid_evaluations(grid_result)
+        @test parsed_horizon == horizon
+        @test band == (2.0, 4.0)
+        @test skipped == 0
+        @test length(rows) == 2
+        first_row = only(filter(row -> row.run_name == "day_10_seed_a", rows))
+        second_row = only(filter(row -> row.run_name == "day_10_seed_b", rows))
+        @test first_row.dark_figure == 27.5
+        @test sum(first_row.infections) == 55
+        @test first_row.cumulative_ratios[8] == 36.0
+        @test first_row.trailing_ratios[8] === nothing
+        @test first_row.trailing_ratios[10] == 49.0
+        @test second_row.cumulative_ratios[1] === nothing
+        @test second_row.trailing_ratios[2] === nothing
+        @test second_row.cumulative_ratios[3] == 3.0
+
+        scatter = joinpath(dir, "dark_figure_by_parameters.svg")
+        timeline = joinpath(dir, "dark_figure_timeline.svg")
+        candidates_csv = joinpath(dir, "dark_figure_candidates.csv")
+        timeline_csv = joinpath(dir, "dark_figure_timeline.csv")
+        html = joinpath(dir, "dark_figure_report.html")
+        GridDarkFigureVisualization.draw_dark_figure_scatter(scatter, rows, band)
+        GridDarkFigureVisualization.draw_timeline_svg(timeline, first_row, band)
+        GridDarkFigureVisualization.write_grid_candidates_csv(candidates_csv, rows)
+        GridDarkFigureVisualization.write_dark_figure_timeline_csv(timeline_csv, rows)
+        GridDarkFigureVisualization.write_dark_figure_html(html, scatter, rows, band, 1)
+
+        scatter_text = read(scatter, String)
+        @test occursin("mild_detection_prob", scatter_text)
+        @test occursin("age_coupling_param", scatter_text)
+        @test occursin("attack rate=0.2500", scatter_text)
+        @test occursin("detections=2", scatter_text)
+        @test occursin("deaths=2", scatter_text)
+        @test occursin("fill-opacity=\".17\"", scatter_text)
+        timeline_text = read(timeline, String)
+        @test occursin("[d−1,d)", timeline_text)
+        @test length(collect(eachmatch(r"<polyline", timeline_text))) == 2
+
+        csv_lines = readlines(timeline_csv)
+        header = split(csv_lines[1], ",")
+        @test "daily_infection_episodes" in header
+        @test "trailing_7d_dark_figure" in header
+        run_index = findfirst(==("run"), header)
+        day_index = findfirst(==("simulation_day"), header)
+        day_eight_rows = filter(csv_lines[2:end]) do line
+            fields = split(line, ",")
+            strip(fields[run_index], '"') == "day_10_seed_a" &&
+                strip(fields[day_index], '"') == "8"
+        end
+        @test length(day_eight_rows) == 1
+        day_eight = only(day_eight_rows)
+        day_eight_values = split(day_eight, ",")
+        @test day_eight_values[findfirst(==("trailing_7d_dark_figure"), header)] == "\"\""
+        @test occursin("Cumulative from day 1", read(html, String))
+        @test occursin("Trailing 7 days", read(html, String))
+        @test occursin("no independent total-infection estimate", read(html, String))
+
+        generated = GridDarkFigureVisualization.visualize_grid_dark_figure(
+            grid_result, joinpath(dir, "generated"))
+        @test generated.evaluations == 2
+        @test generated.plotted == 2
+        @test isfile(generated.html_path)
+        @test isfile(generated.timeline_csv)
+        for png_path in (generated.scatter_png, generated.timeline_png)
+            @test filesize(png_path) > 0
+            @test read(png_path, 8) == UInt8[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+        end
+    end
+end
+
+function write_report_fixture(report_dir)
+    names = [
+        "boosted_mortality_best_150_180_vs_gt",
+        "boosted_mortality_best_150_180_210_vs_gt",
+        "boosted_mortality_fitness_by_horizon",
+        "boosted_mortality_score_evolution",
+    ]
+    for name in names
+        write(joinpath(report_dir, name * ".png"), "png fixture")
+        write(joinpath(report_dir, name * ".svg"), "<svg/>")
+        csv_name = endswith(name, "_vs_gt") ? name * "_daily.csv" :
+                   endswith(name, "_score_evolution") ? name * ".csv" : nothing
+        csv_name === nothing || write(joinpath(report_dir, csv_name), "day,value\n1,1\n")
+    end
+    write(joinpath(report_dir, "unrelated.png"), "ignore me")
 end
 
 @testset "Trajectory visualization" begin
@@ -53,11 +206,31 @@ end
         series = read_trajectory(output_path, 1)
         @test length(series["daily_age_00_04_detections"]) == 3
         @test sum(series["daily_householdcontact"]) == 3
+        @test isempty(variant_series_keys(series, "detections"))
+        @test length(figure_definitions(series; ground_truth=ground_truth)) == 5
+
+        strain_output_path = joinpath(dir, "strain_daily.jld2")
+        jldopen(strain_output_path, "w") do file
+            group = JLD2.Group(file, "1")
+            group["daily_variant_detections_chinese"] = [0, 1, 2]
+            group["daily_variant_detections_omicron"] = [0, 0, 0]
+            group["daily_variant_deaths_chinese"] = [1, 0, 1]
+            group["daily_variant_deaths_omicron"] = [0, 0, 0]
+        end
+        series = read_trajectory(output_path, 1)
+        @test variant_series_keys(series, "detections") ==
+            ["daily_variant_detections_chinese", "daily_variant_detections_omicron"]
+        @test sum(series["daily_variant_detections_chinese"]) == 3
+        @test sum(series["daily_variant_deaths_chinese"]) == 2
+        excluded_series = read_trajectory(output_path, 1; include_variants=false)
+        @test isempty(variant_series_keys(excluded_series, "detections"))
+        @test isempty(variant_series_keys(excluded_series, "deaths"))
         @test calendar_date(1) == "2020-09-02"
         @test calendar_date(3) == "2020-09-04"
         @test trailing_mean([1.0, 2, 3, 4, 5, 6, 7, 8]) == [1.0, 1.5, 2, 2.5, 3, 3.5, 4, 5]
         @test parse_arguments([output_path, "--gt-dir", gt_dir]).gt_dir == gt_dir
         @test parse_arguments([output_path]).gt_dir == DEFAULT_GT_DIR
+        @test !parse_arguments([output_path, "--exclude-variants"]).include_variants
 
         svg = joinpath(dir, "dashboard.svg")
         stats = draw_dashboard(svg, series, "fixture", 1; ground_truth=ground_truth)
@@ -72,12 +245,19 @@ end
         @test occursin("plot-hit-area", read(svg, String))
         @test occursin("GT detections", read(svg, String))
         @test occursin("GT Ages 0–4", read(svg, String))
+        @test occursin("Detections by strain (7-day average)", read(svg, String))
+        @test occursin("Deaths by strain (7-day average)", read(svg, String))
+        @test occursin("Strain panels have no strain-specific ground truth", read(svg, String))
+        @test !occursin("GT Omicron", read(svg, String))
         @test occursin("stroke-dasharray=\"7 4\"", read(svg, String))
         @test occursin("-1.0000", read(svg, String))
         figures = figure_definitions(series; ground_truth=ground_truth)
-        @test length(figures) == 5
+        @test length(figures) == 7
         @test any(line -> line.label == "GT detections" && length(line.values) == 3, figures[1][3])
         @test any(line -> line.label == "GT Ages 0–4", figures[2][3])
+        @test figures[5][1] == "strain_detections"
+        @test figures[6][1] == "strain_deaths"
+        @test [line.label for line in figures[5][3]] == ["Chinese", "Omicron"]
 
         html = joinpath(dir, "dashboard.html")
         write_interactive_html(html, svg, [joinpath(dir, "dashboard.png")])
@@ -85,6 +265,26 @@ end
         @test occursin("wheel", html_text)
         @test occursin("drag to pan", html_text)
         @test occursin("2020-09-02", html_text)
+        @test !occursin("Run analysis reports", html_text)
+
+        write_report_fixture(dir)
+        reports = find_run_analysis_reports(output_path)
+        @test length(reports) == 4
+        @test any(report -> report.title == "Best runs at horizons 150, 180 days vs ground truth", reports)
+        @test count(report -> report.csv_path !== nothing, reports) == 3
+        report_html_dir = joinpath(dir, "visualizations")
+        mkpath(report_html_dir)
+        report_html = joinpath(report_html_dir, "dashboard.html")
+        report_png = joinpath(report_html_dir, "dashboard.png")
+        write(report_png, "png fixture")
+        write_interactive_html(report_html, svg, [report_png]; analysis_reports=reports)
+        report_html_text = read(report_html, String)
+        @test occursin("Run analysis reports", report_html_text)
+        @test occursin("../boosted_mortality_best_150_180_vs_gt.png", report_html_text)
+        @test occursin("../boosted_mortality_best_150_180_vs_gt.svg", report_html_text)
+        @test occursin("../boosted_mortality_best_150_180_vs_gt_daily.csv", report_html_text)
+        @test occursin("../boosted_mortality_score_evolution.csv", report_html_text)
+        @test !occursin("unrelated.png", report_html_text)
 
         daily = joinpath(dir, "daily.csv")
         summary = joinpath(dir, "summary.csv")
@@ -96,15 +296,75 @@ end
         @test header[1:2] == ["simulation_day", "date"]
         @test "gt_daily_detections" in header
         @test "gt_daily_age_00_04_detections" in header
+        @test "daily_variant_detections_chinese" in header
         @test daily_values[1:2] == ["1", "2020-09-02"]
         @test length(daily_values) == length(header)
         @test all(value -> tryparse(Int, value) !== nothing, daily_values[3:end])
         @test daily_values[findfirst(==("gt_daily_detections"), header)] == "10"
+        @test daily_values[findfirst(==("daily_variant_detections_chinese"), header)] == "0"
+        excluded_csv = joinpath(dir, "excluded_variants_daily.csv")
+        write_daily_csv(excluded_csv, excluded_series; ground_truth=ground_truth)
+        excluded_header = split(first(readlines(excluded_csv)), ",")
+        @test !any(startswith(column, "daily_variant_") for column in excluded_header)
         short_daily = joinpath(dir, "short_gt_daily.csv")
         write_daily_csv(short_daily, series; ground_truth=Dict("daily_detections" => [10.0]))
         short_rows = readlines(short_daily)
         @test split(short_rows[3], ",")[findfirst(==("gt_daily_detections"), split(short_rows[1], ","))] == ""
         @test occursin("household_attributed_infections_approx", read(summary, String))
         @test occursin("start_date,2020-09-02", read(summary, String))
+    end
+end
+
+@testset "Run report refresh helpers" begin
+    mktempdir() do dir
+        run_dir = joinpath(dir, "sample-run")
+        gt_dir = joinpath(dir, "gt")
+        mkpath(run_dir)
+        write_gt_fixture(gt_dir)
+        profile = joinpath(dir, "profile.toml")
+        write(profile, "[temporal_constraints]\nsmoothness_weight = 0.3\n")
+
+        for name in ("day_10_seed_complete", "day_10_seed_failed",
+                     "day_10_seed_pending", "day_20_seed_complete")
+            mkpath(joinpath(run_dir, name))
+        end
+        write(joinpath(run_dir, "day_10_seed_complete", "evaluation.json"),
+              "{\"status\":\"completed\"}")
+        write(joinpath(run_dir, "day_10_seed_complete", "output_daily.jld2"),
+              "fixture")
+        write(joinpath(run_dir, "day_10_seed_failed", "evaluation.json"),
+              "{\"status\":\"failed\"}")
+        write(joinpath(run_dir, "day_20_seed_complete", "evaluation.json"),
+              "{\"status\":\"completed\"}")
+
+        options = RunReport.parse_report_arguments([
+            "--run-dir", run_dir, "--profile", profile, "--gt-dir", gt_dir,
+            "--output-dir", joinpath(dir, "report"), "--force",
+        ])
+        @test options["force"]
+        @test options["run-dir"] == run_dir
+        @test options["output-dir"] == joinpath(dir, "report")
+        @test RunReport.candidate_horizons(run_dir) == [10, 20]
+        stable = [(run="day_10_seed_complete",)]
+        counts = RunReport.candidate_counts(run_dir, 10, stable)
+        @test counts.completed == 1
+        @test counts.failed == 1
+        @test counts.unfinished == 1
+        @test RunReport.stage_status(run_dir, 10, counts) ==
+            "in progress; 1 completed, 1 failed, 1 unfinished"
+        @test RunReport.temporal_penalty(Dict(), 10, Dict()) == 0.0
+
+        write(joinpath(gt_dir, "daily_age_total_detections.csv"), "day,value\n1,999\n")
+        write(joinpath(gt_dir, "daily_age_total_deaths.csv"), "day,value\n1,777\n")
+        mapping = Dict(RunReport.gt_file_mapping(gt_dir))
+        @test mapping["daily_detections.csv"] == "daily_age_total_detections.csv"
+        @test mapping["daily_deaths.csv"] == "daily_age_total_deaths.csv"
+        mktempdir() do alias_dir
+            RunReport.prepare_gt_alias(gt_dir, alias_dir)
+            @test first(RunReport.TrajectoryVisualization.read_ground_truth_file(
+                joinpath(alias_dir, "daily_detections.csv"))) == 999.0
+            @test first(RunReport.TrajectoryVisualization.read_ground_truth_file(
+                joinpath(alias_dir, "daily_deaths.csv"))) == 777.0
+        end
     end
 end
