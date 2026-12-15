@@ -31,8 +31,8 @@ const CONTACT_SERIES = [
 function usage()
     println("""
     Usage:
-      julia --project=. scripts/visualize_run.jl RUN_DIR [--output-dir DIR] [--trajectory-id N] [--gt-dir DIR] [--exclude-variants]
-      julia --project=. scripts/visualize_run.jl OUTPUT_DAILY.jld2 [--output-dir DIR] [--trajectory-id N] [--gt-dir DIR] [--exclude-variants]
+      julia --project=. scripts/visualize_run.jl RUN_DIR [--output-dir DIR] [--trajectory-id N] [--gt-dir DIR] [--exclude-variants] [--no-png]
+      julia --project=. scripts/visualize_run.jl OUTPUT_DAILY.jld2 [--output-dir DIR] [--trajectory-id N] [--gt-dir DIR] [--exclude-variants] [--no-png]
 
     RUN_DIR must contain output_daily.jld2. Ground-truth overlays are loaded
     from the project's gt/ directory by default.
@@ -91,6 +91,7 @@ function parse_arguments(args)
     gt_dir = DEFAULT_GT_DIR
     trajectory_id = 1
     include_variants = true
+    include_png = true
     i = 2
     while i <= length(args)
         if args[i] == "--output-dir" && i < length(args)
@@ -102,6 +103,9 @@ function parse_arguments(args)
             i += 2
         elseif args[i] == "--exclude-variants"
             include_variants = false
+            i += 1
+        elseif args[i] == "--no-png"
+            include_png = false
             i += 1
         elseif args[i] == "--gt-dir" && i < length(args)
             gt_dir = abspath(args[i + 1])
@@ -118,7 +122,8 @@ function parse_arguments(args)
     run_name = isdir(input) ? basename(input) : basename(dirname(input))
     output_dir === nothing && (output_dir = joinpath(dirname(input_file), "visualizations"))
     (input_file=input_file, output_dir=output_dir, trajectory_id=trajectory_id,
-     run_name=run_name, gt_dir=gt_dir, include_variants=include_variants)
+     run_name=run_name, gt_dir=gt_dir, include_variants=include_variants,
+     include_png=include_png)
 end
 
 function required_series(group, key)
@@ -648,13 +653,15 @@ button,a{font:inherit;padding:7px 11px;border:1px solid #c8d0dc;border-radius:6p
         println(io, """</div>
 """)
         write_run_analysis_section(io, path, analysis_reports)
-        println(io, """<div class="card toolbar"><strong>PNG figures:</strong>""")
-        for png_path in png_paths
-            name = basename(png_path)
-            println(io, """<a href="$(xml_escape(name))" download="$(xml_escape(name))">$(xml_escape(name))</a>""")
+        if !isempty(png_paths)
+            println(io, """<div class="card toolbar"><strong>PNG figures:</strong>""")
+            for png_path in png_paths
+                name = basename(png_path)
+                println(io, """<a href="$(xml_escape(name))" download="$(xml_escape(name))">$(xml_escape(name))</a>""")
+            end
+            println(io, "</div>")
         end
-        println(io, """</div>
-<div id="tooltip" role="status"></div>
+        println(io, """<div id="tooltip" role="status"></div>
 <script>
 $(INTERACTIVE_SCRIPT)
 </script>
@@ -669,33 +676,44 @@ function is_run_report_png(filename)
     occursin(r"_best_[0-9]+(?:_[0-9]+)*_vs_gt\.png$", filename)
 end
 
+function is_run_report_svg(filename)
+    endswith(filename, "_fitness_by_horizon.svg") ||
+    endswith(filename, "_score_evolution.svg") ||
+    occursin(r"_best_[0-9]+(?:_[0-9]+)*_vs_gt\.svg$", filename)
+end
+
 function run_report_title(filename)
-    if endswith(filename, "_fitness_by_horizon.png")
+    stem = splitext(filename)[1]
+    if endswith(stem, "_fitness_by_horizon")
         return "Candidate fitness by horizon"
-    elseif endswith(filename, "_score_evolution.png")
+    elseif endswith(stem, "_score_evolution")
         return "Optimization score evolution"
     end
-    horizons = match(r"_best_([0-9]+(?:_[0-9]+)*)_vs_gt\.png$", filename)
-    horizons === nothing && return splitext(filename)[1]
+    horizons = match(r"_best_([0-9]+(?:_[0-9]+)*)_vs_gt$", stem)
+    horizons === nothing && return stem
     "Best runs at horizons $(replace(horizons.captures[1], "_" => ", ")) days vs ground truth"
 end
 
-function find_run_analysis_reports(input_file)
+function find_run_analysis_reports(input_file; include_png=true)
     input_dir = dirname(input_file)
     candidates = unique([input_dir, dirname(input_dir)])
     for directory in candidates
         isdir(directory) || continue
-        images = sort(filter(is_run_report_png, readdir(directory)))
+        images = sort(filter(include_png ? is_run_report_png : is_run_report_svg,
+                             readdir(directory)))
         isempty(images) && continue
         reports = NamedTuple[]
         for image in images
             stem = splitext(image)[1]
             svg_path = joinpath(directory, stem * ".svg")
+            png_path = joinpath(directory, stem * ".png")
             csv_name = endswith(stem, "_vs_gt") ? stem * "_daily.csv" : stem * ".csv"
             csv_path = joinpath(directory, csv_name)
             push!(reports, (
                 title=run_report_title(image),
-                png_path=joinpath(directory, image),
+                image_path=joinpath(directory, image),
+                image_format=uppercase(splitext(image)[2][2:end]),
+                png_path=isfile(png_path) ? png_path : nothing,
                 svg_path=isfile(svg_path) ? svg_path : nothing,
                 csv_path=isfile(csv_path) ? csv_path : nothing,
             ))
@@ -713,11 +731,11 @@ function write_run_analysis_section(io, html_path, reports)
     isempty(reports) && return
     println(io, """<section class="card"><h2>Run analysis reports</h2><div class="report-grid">""")
     for report in reports
-        png_href = xml_escape(relative_html_path(report.png_path, html_path))
+        image_href = xml_escape(relative_html_path(report.image_path, html_path))
         println(io, """<article class="report-card"><h3>$(xml_escape(report.title))</h3>""")
-        println(io, """<a href="$png_href" target="_blank" rel="noopener"><img src="$png_href" alt="$(xml_escape(report.title))"></a>""")
-        print(io, """<nav class="report-links"><a href="$png_href" target="_blank" rel="noopener">PNG</a>""")
-        if report.svg_path !== nothing
+        println(io, """<a href="$image_href" target="_blank" rel="noopener"><img src="$image_href" alt="$(xml_escape(report.title))"></a>""")
+        print(io, """<nav class="report-links"><a href="$image_href" target="_blank" rel="noopener">$(report.image_format)</a>""")
+        if report.svg_path !== nothing && report.image_format != "SVG"
             svg_href = xml_escape(relative_html_path(report.svg_path, html_path))
             print(io, """ · <a href="$svg_href" target="_blank" rel="noopener">SVG</a>""")
         end
@@ -796,8 +814,10 @@ function main(args)
         write_figure_svg(figure_svg, title, lines, y_label, replace(name, "_" => "-"))
         push!(svg_paths, figure_svg)
     end
-    png_paths = write_pngs(svg_paths)
-    analysis_reports = find_run_analysis_reports(options.input_file)
+    png_paths = options.include_png ? write_pngs(svg_paths) : String[]
+    analysis_reports = find_run_analysis_reports(
+        options.input_file; include_png=options.include_png,
+    )
     write_interactive_html(dashboard_html, dashboard_svg, png_paths;
                            analysis_reports=analysis_reports)
     write_daily_csv(daily_csv, series; ground_truth=ground_truth)

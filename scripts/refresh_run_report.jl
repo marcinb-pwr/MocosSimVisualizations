@@ -16,25 +16,30 @@ const SUMMARY_COLUMNS = [
     "horizon", "completed_candidates", "best_objective", "data_score",
     "temporal_penalty", "selected_run", "stage_status",
 ]
-const DASHBOARD_FILES = [
+const DASHBOARD_BASE_FILES = [
     "trajectory_dashboard.html",
     "trajectory_dashboard.svg",
+    "daily_trajectory.csv",
+    "trajectory_summary.csv",
+]
+const DASHBOARD_PNG_FILES = [
     "trajectory_dashboard.png",
     "daily_epidemic_outcomes.png",
     "age_group_detections.png",
     "age_group_deaths.png",
     "contact_setting_infections.png",
     "cumulative_outcomes.png",
-    "daily_trajectory.csv",
-    "trajectory_summary.csv",
 ]
+
+dashboard_files(include_png) = include_png ?
+    vcat(DASHBOARD_BASE_FILES, DASHBOARD_PNG_FILES) : DASHBOARD_BASE_FILES
 
 function usage()
     println("""
     Refresh a report from saved MocosSim candidate outputs (no simulation replay):
 
       julia --project=. scripts/refresh_run_report.jl \\
-        --run-dir PATH --profile PATH --gt-dir PATH [--output-dir PATH] [--title TEXT] [--force]
+        --run-dir PATH --profile PATH --gt-dir PATH [--output-dir PATH] [--title TEXT] [--force] [--no-png]
 
     --run-dir must contain day_<horizon>_seed_* candidate directories.
     --profile is the TemporalAdjustment TOML profile used to score candidates.
@@ -44,12 +49,16 @@ function usage()
 end
 
 function parse_report_arguments(args)
-    options = Dict{String,Any}("force" => false)
+    options = Dict{String,Any}("force" => false, "include-png" => true)
     i = 1
     while i <= length(args)
         arg = args[i]
         if arg == "--force"
             options["force"] = true
+            i += 1
+            continue
+        elseif arg == "--no-png"
+            options["include-png"] = false
             i += 1
             continue
         end
@@ -270,7 +279,7 @@ end
 
 file_signature(path) = "$(filesize(path)):$(stat(path).mtime)"
 
-function dashboard_metadata(candidate, profile_path, gt_source, gt_signature)
+function dashboard_metadata(candidate, profile_path, gt_source, gt_signature; include_png=true)
     visualizer_path = joinpath(@__DIR__, "visualize_run.jl")
     Dict{String,Any}(
         "selected_run" => candidate.run,
@@ -285,14 +294,15 @@ function dashboard_metadata(candidate, profile_path, gt_source, gt_signature)
         "gt_signature" => gt_signature,
         "visualizer_signature" => file_signature(visualizer_path),
         "report_signature" => file_signature(joinpath(@__DIR__, "refresh_run_report.jl")),
+        "include_png" => include_png,
     )
 end
 
-function reusable_dashboard(directory, metadata)
+function reusable_dashboard(directory, metadata; include_png=true)
     metadata_path = joinpath(directory, "report_metadata.json")
     isfile(metadata_path) || return false
     all(name -> isfile(joinpath(directory, name)) && filesize(joinpath(directory, name)) > 0,
-        DASHBOARD_FILES) || return false
+        dashboard_files(include_png)) || return false
     saved = try
         JSON.parsefile(metadata_path)
     catch
@@ -461,7 +471,8 @@ function best_metric_lines(horizons, selected, series_by_horizon, gt, event)
     lines
 end
 
-function write_overview_figures(output_dir, prefix, horizons, selected, series_by_horizon, gt)
+function write_overview_figures(output_dir, prefix, horizons, selected, series_by_horizon, gt;
+                                include_png=true)
     detection_svg = joinpath(output_dir, "$(prefix)_best_detections_vs_gt.svg")
     death_svg = joinpath(output_dir, "$(prefix)_best_deaths_vs_gt.svg")
     detection_png = joinpath(output_dir, "$(prefix)_best_detections_vs_gt.png")
@@ -476,19 +487,23 @@ function write_overview_figures(output_dir, prefix, horizons, selected, series_b
         best_metric_lines(horizons, selected, series_by_horizon, gt, "deaths"),
         "Deaths per day", "best-deaths-vs-gt",
     )
-    converter = Sys.which("rsvg-convert")
-    run(`$converter -o $detection_png $detection_svg`)
-    run(`$converter -o $death_png $death_svg`)
-    all(path -> isfile(path) && filesize(path) > 0,
-        (detection_png, death_png)) ||
-        error("Could not render overview PNGs")
+    if include_png
+        converter = Sys.which("rsvg-convert")
+        converter === nothing && error("PNG export needs rsvg-convert (librsvg); pass --no-png to skip PNGs.")
+        run(`$converter -o $detection_png $detection_svg`)
+        run(`$converter -o $death_png $death_svg`)
+        all(path -> isfile(path) && filesize(path) > 0,
+            (detection_png, death_png)) ||
+            error("Could not render overview PNGs")
+    end
     write_best_comparison_csv(
         joinpath(output_dir, "$(prefix)_best_runs_vs_gt_daily.csv"),
         horizons, selected, series_by_horizon, gt,
     )
 end
 
-function write_report_html(path, options, rows, stable_horizons, prefix, latest_checkpoint)
+function write_report_html(path, options, rows, stable_horizons, prefix, latest_checkpoint;
+                           include_png=true)
     run_dir = options["run-dir"]
     gt_source = options["gt-dir"]
     latest_horizon = maximum(row.horizon for row in rows)
@@ -526,10 +541,11 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
         status = checkpoint_exists(run_dir, row.horizon) ?
             "stable completed candidate" : "best completed candidate so far; stage in progress"
         plural = stable_count == 1 ? "" : "s"
+        dashboard_asset = dashboard * (include_png ? ".png" : ".svg")
         println(cards,
             """<article class="candidate"><h3>Day $(row.horizon) · objective $(@sprintf("%.6f", candidate.objective))</h3>""",
             """<p>$stable_count stable completed candidate$plural · $(escape_html(status)) · best run <code>$(escape_html(candidate.run))</code></p>""",
-            """<a href="$(dashboard).png"><img src="$(dashboard).png" alt="Best day $(row.horizon) trajectory dashboard"></a>""",
+            """<a href="$dashboard_asset"><img src="$dashboard_asset" alt="Best day $(row.horizon) trajectory dashboard"></a>""",
             """<p><a class="button" href="$(dashboard).html">Open interactive dashboard</a></p></article>""")
     end
 
@@ -540,12 +556,13 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
     else
         detections = "$(inputs)/$(prefix)_best_detections_vs_gt"
         deaths = "$(inputs)/$(prefix)_best_deaths_vs_gt"
+        image_extension = include_png ? ".png" : ".svg"
         scores = "$(inputs)/$(prefix)_candidate_scores.csv"
         daily = "$(inputs)/$(prefix)_best_runs_vs_gt_daily.csv"
         """<section><h2>Best completed runs vs scoring ground truth</h2>
         <p>Daily detections and deaths use trailing 7-day averages; each simulation ends at its fitted horizon.</p>
-        <div class="grid"><article><h3>Detections</h3><a href="$(detections).png"><img src="$(detections).png" alt="Best detections by horizon versus ground truth"></a><p><a href="$(detections).svg">SVG</a></p></article>
-        <article><h3>Deaths</h3><a href="$(deaths).png"><img src="$(deaths).png" alt="Best deaths by horizon versus ground truth"></a><p><a href="$(deaths).svg">SVG</a></p></article></div>
+        <div class="grid"><article><h3>Detections</h3><a href="$(detections)$(image_extension)"><img src="$(detections)$(image_extension)" alt="Best detections by horizon versus ground truth"></a><p><a href="$(detections).svg">SVG</a></p></article>
+        <article><h3>Deaths</h3><a href="$(deaths)$(image_extension)"><img src="$(deaths)$(image_extension)" alt="Best deaths by horizon versus ground truth"></a><p><a href="$(deaths).svg">SVG</a></p></article></div>
         <p><a href="$(daily)" download>Daily comparison CSV</a> · <a href="$(scores)" download>Candidate score CSV</a></p></section>"""
     end
 
@@ -577,8 +594,9 @@ end
 
 function refresh_report(args)
     options = parse_report_arguments(args)
-    Sys.which("rsvg-convert") === nothing &&
-        error("PNG export needs rsvg-convert (librsvg); install it and rerun.")
+    include_png = options["include-png"]
+    include_png && Sys.which("rsvg-convert") === nothing &&
+        error("PNG export needs rsvg-convert (librsvg); install it or pass --no-png.")
 
     run_dir = options["run-dir"]
     output_dir = options["output-dir"]
@@ -631,7 +649,7 @@ function refresh_report(args)
             )
             write_overview_figures(
                 inputs_dir, prefix, stable_horizons, selected,
-                series_by_horizon, gt,
+                series_by_horizon, gt; include_png=include_png,
             )
         end
 
@@ -639,20 +657,24 @@ function refresh_report(args)
             candidate = selected[horizon]
             dashboard_dir = joinpath(dashboards_dir, "day_$(horizon)")
             metadata = dashboard_metadata(
-                candidate, options["profile"], options["gt-dir"], gt_signature,
+                candidate, options["profile"], options["gt-dir"], gt_signature;
+                include_png=include_png,
             )
-            if !options["force"] && reusable_dashboard(dashboard_dir, metadata)
+            if !options["force"] &&
+               reusable_dashboard(dashboard_dir, metadata; include_png=include_png)
                 reused += 1
                 println("Reusing day-$horizon dashboard ($(candidate.run))")
                 continue
             end
             mkpath(dashboard_dir)
-            TrajectoryVisualization.main([
+            visualizer_args = [
                 candidate.directory,
                 "--output-dir", dashboard_dir,
                 "--gt-dir", gt_alias_dir,
                 "--exclude-variants",
-            ])
+            ]
+            include_png || push!(visualizer_args, "--no-png")
+            TrajectoryVisualization.main(visualizer_args)
             write_dashboard_metadata(
                 joinpath(dashboard_dir, "report_metadata.json"), metadata,
             )
@@ -665,13 +687,14 @@ function refresh_report(args)
     latest_checkpoint = isempty(checkpoints) ? nothing : maximum(checkpoints)
     write_report_html(
         joinpath(output_dir, "index.html"), options, rows,
-        stable_horizons, prefix, latest_checkpoint,
+        stable_horizons, prefix, latest_checkpoint; include_png=include_png,
     )
     latest = last(rows)
     println("Report: ", joinpath(output_dir, "index.html"))
     println("Stable horizons: ", length(stable_horizons), "/", length(horizons))
     println("Dashboards rendered: $rendered; reused: $reused")
     println("Latest horizon: day $(latest.horizon) ($(latest.stage))")
+    include_png || println("PNG generation skipped; report uses HTML and SVG.")
     println("No simulations were launched; source run artifacts were read only.")
 end
 

@@ -231,6 +231,7 @@ end
         @test parse_arguments([output_path, "--gt-dir", gt_dir]).gt_dir == gt_dir
         @test parse_arguments([output_path]).gt_dir == DEFAULT_GT_DIR
         @test !parse_arguments([output_path, "--exclude-variants"]).include_variants
+        @test !parse_arguments([output_path, "--no-png"]).include_png
 
         svg = joinpath(dir, "dashboard.svg")
         stats = draw_dashboard(svg, series, "fixture", 1; ground_truth=ground_truth)
@@ -285,6 +286,27 @@ end
         @test occursin("../boosted_mortality_best_150_180_vs_gt_daily.csv", report_html_text)
         @test occursin("../boosted_mortality_score_evolution.csv", report_html_text)
         @test !occursin("unrelated.png", report_html_text)
+        svg_reports = find_run_analysis_reports(output_path; include_png=false)
+        @test length(svg_reports) == 4
+        svg_report_html = joinpath(report_html_dir, "svg-reports.html")
+        write_interactive_html(svg_report_html, svg, String[];
+                               analysis_reports=svg_reports)
+        svg_report_text = read(svg_report_html, String)
+        @test occursin("../boosted_mortality_best_150_180_vs_gt.svg", svg_report_text)
+        @test !occursin("../boosted_mortality_best_150_180_vs_gt.png", svg_report_text)
+        @test !occursin("PNG figures:", svg_report_text)
+
+        svg_only_dashboard = joinpath(dir, "svg-only-dashboard")
+        main([
+            output_path, "--output-dir", svg_only_dashboard,
+            "--gt-dir", gt_dir, "--exclude-variants", "--no-png",
+        ])
+        @test isfile(joinpath(svg_only_dashboard, "trajectory_dashboard.svg"))
+        @test isfile(joinpath(svg_only_dashboard, "trajectory_dashboard.html"))
+        @test !isfile(joinpath(svg_only_dashboard, "trajectory_dashboard.png"))
+        svg_only_html = read(joinpath(svg_only_dashboard, "trajectory_dashboard.html"), String)
+        @test occursin("<svg", svg_only_html)
+        @test !occursin("PNG figures:", svg_only_html)
 
         daily = joinpath(dir, "daily.csv")
         summary = joinpath(dir, "summary.csv")
@@ -366,5 +388,65 @@ end
             @test first(RunReport.TrajectoryVisualization.read_ground_truth_file(
                 joinpath(alias_dir, "daily_deaths.csv"))) == 777.0
         end
+
+        no_png_run_dir = joinpath(dir, "no-png-run")
+        candidate_dir = joinpath(no_png_run_dir, "day_3_seed_complete")
+        mkpath(candidate_dir)
+        write(joinpath(candidate_dir, "evaluation.json"),
+              "{\"status\":\"completed\",\"score\":0.4}")
+        write(joinpath(candidate_dir, "config_candidate.json"), "{}")
+        jldopen(joinpath(candidate_dir, "output_daily.jld2"), "w") do file
+            group = JLD2.Group(file, "1")
+            for (key, values) in (
+                ("daily_infections", [10, 11, 12]),
+                ("daily_detections", [2, 3, 4]),
+                ("daily_deaths", [0, 1, 0]),
+                ("daily_hospitalizations", [1, 1, 2]),
+            )
+                group[key] = values
+            end
+            for (index, (age_key, _)) in enumerate(AGE_BANDS)
+                group["daily_age_$(age_key)_detections"] = fill(index, 3)
+                group["daily_age_$(age_key)_deaths"] = fill(index - 1, 3)
+            end
+            for (key, _, _) in CONTACT_SERIES
+                group["daily_$(key)"] = fill(1, 3)
+            end
+        end
+        no_png_report_dir = joinpath(dir, "no-png-report")
+        no_png_options = RunReport.parse_report_arguments([
+            "--run-dir", no_png_run_dir,
+            "--profile", profile,
+            "--gt-dir", gt_dir,
+            "--output-dir", no_png_report_dir,
+            "--no-png",
+        ])
+        @test !no_png_options["include-png"]
+
+        old_path = get(ENV, "PATH", "")
+        ENV["PATH"] = mktempdir()
+        try
+            @test Sys.which("rsvg-convert") === nothing
+            RunReport.refresh_report([
+                "--run-dir", no_png_run_dir,
+                "--profile", profile,
+                "--gt-dir", gt_dir,
+                "--output-dir", no_png_report_dir,
+                "--title", "SVG-only report",
+                "--no-png",
+            ])
+        finally
+            ENV["PATH"] = old_path
+        end
+        no_png_files = String[]
+        for (directory, _, files) in walkdir(no_png_report_dir), filename in files
+            endswith(filename, ".png") && push!(no_png_files, joinpath(directory, filename))
+        end
+        @test isempty(no_png_files)
+        @test isfile(joinpath(no_png_report_dir, "inputs", "no-png-run_best_detections_vs_gt.svg"))
+        @test isfile(joinpath(no_png_report_dir, "dashboards", "day_3", "trajectory_dashboard.svg"))
+        no_png_index = read(joinpath(no_png_report_dir, "index.html"), String)
+        @test occursin("no-png-run_best_detections_vs_gt.svg", no_png_index)
+        @test !occursin("no-png-run_best_detections_vs_gt.png", no_png_index)
     end
 end

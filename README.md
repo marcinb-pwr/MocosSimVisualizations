@@ -116,7 +116,8 @@ RUNS=../MocosSimTemporalAdjustment
   --profile "$RUNS/experiments/dec14.toml" \
   --gt-dir "$RUNS/gt" \
   --output-dir partial-results/dec14 \
-  --title "Dec 14 run"
+  --title "Dec 14 run" \
+  --no-png
 ```
 
 Change the profile path if the setup uses a differently named TOML file. Rerun
@@ -132,9 +133,11 @@ Unchanged trajectory dashboards are reused on later refreshes; changed best
 candidates and new horizons are rendered. The summary table, overview figures,
 and HTML index are updated each time. Pass `--force` to regenerate all
 dashboards. Output includes `index.html`, `partial_candidate_summary.csv`,
-overview SVG/PNG figures, and an interactive dashboard per horizon with a
+overview SVG figures and an interactive dashboard per horizon with a
 usable completed output. The report output directory must be outside the
-source run directory. PNG export requires `rsvg-convert`.
+source run directory. Add `--no-png` to skip PNG rendering and use SVG images
+in the HTML report; this mode does not require `rsvg-convert`. Without that
+option, PNG export requires `rsvg-convert`.
 
 ## Grid dark-figure report
 
