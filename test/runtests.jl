@@ -619,3 +619,54 @@ end
                        read(joinpath(no_png_report_dir, "partial_candidate_summary.csv"), String))
     end
 end
+
+@testset "episode report takes precedence over a stale variant sidecar" begin
+    mktempdir() do directory
+        file = joinpath(directory, "output_daily.jld2")
+        write_report_trajectory(file)
+        jldopen(file, "a+") do f
+            group = f["1"]
+            group["daily_first_infections"] = [10, 10, 9]
+            group["daily_reinfections"] = [0, 1, 3]
+            group["daily_variant_infections_chinese"] = [9, 10, 11]
+            group["daily_variant_infections_omicron"] = [1, 1, 1]
+            group["daily_variant_reinfections_chinese"] = [0, 1, 3]
+            group["daily_variant_detections_omicron"] = [1, 1, 1]
+        end
+        jldopen(joinpath(directory, "strain_daily.jld2"), "w") do f
+            group = JLD2.Group(f, "1")
+            group["daily_variant_detections_omicron"] = [100, 100, 100]
+        end
+        series = read_trajectory(file, 1)
+        @test series["daily_variant_detections_omicron"] == [1, 1, 1]
+        @test series["daily_reinfections"] == [0, 1, 3]
+        @test read_trajectory(file, 1; include_variants=false)["daily_first_infections"] == [10, 10, 9]
+        csv = joinpath(directory, "daily.csv")
+        write_daily_csv(csv, series)
+        @test occursin("daily_first_infections,daily_reinfections", readline(csv))
+        svg = joinpath(directory, "dashboard.svg")
+        stats = draw_dashboard(svg, series, "episodes", 1)
+        @test stats.first_infections + stats.reinfections == stats.infections == 33
+        @test occursin("Cumulative events", read(svg, String))
+        summary = joinpath(directory, "summary.csv")
+        write_summary_csv(summary, stats, "episodes", 1)
+        @test occursin(",first_infections,29,", read(summary, String))
+        @test occursin(",reinfections,4,", read(summary, String))
+        jldopen(file, "a+") do f
+            f["1"]["daily_variant_deaths_omicron"] = [0, 1, 0]
+        end
+        @test_throws ErrorException read_trajectory(file, 1)
+    end
+end
+
+@testset "standalone dashboards use the same aggregate GT as the fit report" begin
+    mktempdir() do directory
+        expected = write_gt_fixture(directory)
+        write(joinpath(directory, "daily_age_total_detections.csv"), "day,value\n1,77\n")
+        write(joinpath(directory, "daily_age_total_deaths.csv"), "day,value\n1,8\n")
+        series = read_ground_truth_data(directory)
+        @test series["daily_detections"] == [77]
+        @test series["daily_deaths"] == [8]
+        @test series["daily_hospitalizations"] == expected["daily_hospitalizations"]
+    end
+end
