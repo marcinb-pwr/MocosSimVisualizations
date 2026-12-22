@@ -670,3 +670,16 @@ end
         @test series["daily_hospitalizations"] == expected["daily_hospitalizations"]
     end
 end
+
+include(joinpath(@__DIR__, "..", "scripts", "transmission_report.jl"))
+@testset "Transmission dashboard" begin
+    mktempdir() do dir
+        file = joinpath(dir, "run.json")
+        write(file, JSON.json(Dict("schema"=>"mocos-timing-1", "seed"=>1,
+                                    "limit"=>240, "last_event"=>240, "rows"=>[])))
+        html = transmission_dashboard([file])
+        @test occursin("mocos-timing-1", html)
+        @test !occursin("__RUNS__", html)
+        @test_throws ErrorException transmission_dashboard([file,file])
+    end
+end

@@ -234,3 +234,14 @@ number of subsequent infection episodes. Separate legacy sidecars are still
 supported for older trajectories. Regenerate reports in a fresh directory
 after re-running a simulation. The old aggregates alone cannot restore lost
 detections.
+
+### Transmission report
+
+Use Julia 1.7.0 and run `julia --project=. scripts/transmission_report.jl report.html timing_*.json`
+with MocosSimLauncher transmission reports from one scenario, one file per
+seed with the same observation limit. Open the self-contained HTML offline.
+The Polish dashboard compares within-household and other contacts by source
+household size. Histogram bins are one day wide. The grouped ECDF reports
+fractions below integer day boundaries. Pooled means use counts and sums.
+Min–max ranges summarize seed means with observations. Published SI confidence
+intervals provide context only. Avoid pooling different configurations.
