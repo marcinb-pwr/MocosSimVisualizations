@@ -1,0 +1,89 @@
+<!doctype html><html lang="pl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Odstępy transmisji · MOCOS</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1070px;padding:3vw;background:#f4f6f9;color:#142942;font:16px/1.45 system-ui}
+section{background:white;border:1px solid #dfe5ed;border-radius:15px;margin:18px 0;padding:20px;overflow:auto}
+h1,h2,p{margin:0 0 10px}h2{font-size:19px}small,p{color:#53677c}small{display:block}
+nav{display:flex;flex-wrap:wrap;gap:12px}label{flex:1;font-size:14px}
+select{display:block;border-radius:8px;padding:9px;border:1px solid #bccada;background:white;font:inherit;width:100%;min-width:145px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:right;padding:10px;border-bottom:1px solid #edf0f5;white-space:nowrap}th:first-child,td:first-child{text-align:left}
+th:nth-child(2),.home{color:#145dcc}th:nth-child(3),.away{color:#b94a12}
+svg{width:100%;min-width:540px}a{color:#145dcc}tr:hover{background:#f4f8ff}
+</style>
+<small>MOCOS / ANALIZA EPIZODÓW</small><h1>Odstępy transmisji</h1><p id="period"></p>
+<nav><label>Próba<select id="seed"><option value="">Wszystkie seedy</option></select></label>
+<label>Wielkość domu źródła<select id="size"><option value="">Wszystkie</option></select></label>
+<label>Miara<select id="metric"></select></label><label>Widok<select id="mode"><option>Histogram</option><option>Dystrybuanta</option></select></label></nav>
+<section><h2 id="heading"></h2><b class="home">● W domu</b>　<b class="away">◆ Poza domem</b>
+<div id="plot"></div><small id="caption"></small></section>
+<section><h2>Porównanie kanałów</h2><p>Średnia ważona obserwacjami · n · zakres średnich między seedami</p>
+<table><thead><tr><th>Miara</th><th>W domu</th><th>Poza domem</th></tr></thead><tbody id="rows"></tbody></table>
+<small>Zakres min–max obejmuje seedy z obserwacjami. Nie jest przedziałem ufności. Brak danych oznaczono kreską. Liczba transmisji to suma po seedach.</small></section>
+<section><h2>Odniesienie do badań</h2>
+<p>Średni SI w dniach, 95% CI · <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC7258488/">Du i wsp. (2020)</a></p>
+<table><thead><tr><th>Źródło</th><th>W domu</th><th>Poza domem</th></tr></thead>
+<tbody><tr><td>Chiny</td><td>4,03 [3,12–4,94]</td><td>4,56 [3,85–5,27]</td></tr><tr id="compare"></tr></tbody></table>
+<small>Badanie dotyczy innej populacji i sposobu ustalania par. Przedziały dotyczą średnich, a nie pojedynczych transmisji.</small></section>
+<p>GI zaplanowany obejmuje próby pobrane z kolejki, także odrzucone. GI dla par SI wymaga obu czasów objawów. Każdy epizod źródłowy liczony jest raz w danym kanale w wierszu „unikalne”.</p>
+<script>
+const runs=__RUNS__, el=id=>document.getElementById(id);
+const labels={gi:"GI zrealizowany",planned:"GI zaplanowany",si:"SI",gi_matched:"GI dla par SI",latent_source:"Latencja źródła",latent_target:"Latencja odbiorcy",inc_source:"Inkubacja źródła · pary",inc_unique:"Inkubacja źródła · unikalne",inc_target:"Inkubacja odbiorcy",inc_a_matched:"Inkubacja źródła · pary SI",inc_b_matched:"Inkubacja odbiorcy · pary SI",pre:"Transmisje przed objawami",negative:"Ujemne SI"};
+const fmt=x=>x.toLocaleString("pl-PL",{minimumFractionDigits:2,maximumFractionDigits:2});
+for(const r of runs)el("seed").add(new Option("Seed "+r.seed,r.seed));
+for(const n of [...new Set(runs.flatMap(r=>r.rows.map(x=>x.size)))].sort((a,b)=>a-b))el("size").add(new Option(n,n));
+for(const [k,v] of Object.entries(labels))if(!["pre","negative"].includes(k))el("metric").add(new Option(v,k));
+function aggregate(selected,home,key){
+ let n=0,sum=0,bins={},means=[];
+ for(const run of selected){
+  let count=0,total=0;
+  for(const row of run.rows){
+   if(row.home!==home||row.metric!==key||(el("size").value&&row.size!==+el("size").value))continue;
+   count+=row.n;total+=row.sum;
+   for(const [d,c] of Object.entries(row.bins))bins[d]=(bins[d]||0)+c;
+  }
+  if(count)means.push(total/count);
+  sum+=total;n+=count;
+ }
+ return {n,bins,means,mean:sum/n};
+}
+function cell({n,mean,means},unit){
+ if(!n)return "—";
+ const range=means.length>1?" · "+fmt(Math.min(...means))+"–"+fmt(Math.max(...means)):"";
+ return fmt(mean)+unit+"<small>n = "+n.toLocaleString("pl-PL")+range+"</small>";
+}
+function render(){
+ const selected=runs.filter(r=>!el("seed").value||r.seed===+el("seed").value);
+ el("period").textContent="Dni od 0 do "+selected[0].limit+" (bez prawego końca) · seedy: "+selected.length+
+ (selected.some(r=>r.last_event<r.limit)?" · Uwaga, część przebiegów zakończyła się wcześniej.":"");
+ const pair=k=>[true,false].map(h=>aggregate(selected,h,k));
+ const row=(name,values)=>"<tr><td>"+name+"</td>"+values.map(x=>"<td>"+x+"</td>").join("")+"</tr>";
+ el("rows").innerHTML=row("Liczba transmisji",pair("gi").map(x=>x.n.toLocaleString("pl-PL")))+
+ Object.entries(labels).map(([k,v])=>row(v,pair(k).map(x=>cell(x,["pre","negative"].includes(k)?"%":" d")))).join("");
+ el("compare").innerHTML="<td>Symulacja</td>"+pair("si").map(x=>"<td>"+(x.n?fmt(x.mean):"—")+"</td>").join("");
+ const key=el("metric").value, data=pair(key),cdf=el("mode").selectedIndex===1;
+ el("heading").textContent=labels[key]+" · dni";
+ el("caption").textContent=cdf?"Odsetek obserwacji poniżej granicy dnia. Dystrybuanta grupowana.":"Udział w kanale w przedziałach [d, d+1).";
+ const days=data.flatMap(x=>Object.keys(x.bins).map(Number));
+ if(!days.length){el("plot").textContent="Brak obserwacji";return}
+ const lo=Math.min(...days),hi=Math.max(...days)+1;
+ const top=cdf?1:Math.max(...data.flatMap(x=>Object.values(x.bins).map(n=>n/x.n)));
+ const X=d=>60+780*(d-lo)/(hi-lo),Y=v=>270-240*v/top;
+ let svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 870 310" font-size="13" fill="#53677c">';
+ for(let i=0;i<=4;i++){
+  const y=Y(top*i/4);
+  svg+='<path stroke="#e1e6ee" d="M60 '+y+'H840"/><text x="54" text-anchor="end" y="'+(y+4)+'">'+(25*top*i).toFixed(1)+'%</text>';
+ }
+ for(let d=lo;d<=hi;d+=Math.ceil((hi-lo)/12))svg+='<text x="'+X(d)+'" y="293" text-anchor="middle">'+d+'</text>';
+ data.forEach(({bins,n},i)=>{
+  if(!n)return;
+  let path="M60 270",acc=0;
+  for(let d=lo;d<hi;d++){
+   const v=(bins[d]||0)/n;acc+=v;
+   path+=cdf?" H"+X(d+1)+" V"+Y(acc):" V"+Y(v)+" H"+X(d+1);
+  }
+  svg+='<path d="'+path+'" stroke="'+(i?"#c65316":"#145dcc")+'" stroke-width="2.7" stroke-dasharray="'+(i?"7 4":"none")+'" fill="none"/>';
+ });
+ el("plot").innerHTML=svg+"</svg>";
+}
+document.querySelectorAll("select").forEach(s=>s.onchange=render);render();
+</script></html>
