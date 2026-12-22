@@ -217,3 +217,20 @@ causality. The dashboard and summary CSV label it accordingly.
 ```sh
 "$JULIA" --project=. test/runtests.jl
 ```
+
+### Daily reports with reinfections
+
+Standalone dashboards and partial fit reports both prefer the GT files
+`daily_age_total_detections.csv` and `daily_age_total_deaths.csv` when present.
+The files `daily_detections.csv` and `daily_deaths.csv` remain fallbacks.
+
+For episode-based launcher output, the embedded variant series are authoritative.
+An older `strain_daily.jld2` beside the file cannot replace them. The reader
+checks daily variant sums against the trajectory totals. The CSV includes
+`daily_first_infections` and `daily_reinfections`. Both are counts of episodes.
+Their daily sum is `daily_infections`. The trajectory summary reports both
+totals so the number of people ever infected stays separate from the
+number of subsequent infection episodes. Separate legacy sidecars are still
+supported for older trajectories. Regenerate reports in a fresh directory
+after re-running a simulation. The old aggregates alone cannot restore lost
+detections.

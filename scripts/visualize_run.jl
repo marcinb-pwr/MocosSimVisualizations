@@ -73,7 +73,10 @@ function read_ground_truth_data(gt_dir)
         ("daily_deaths", "daily_deaths.csv"),
         ("daily_hospitalizations", "daily_hospitalizations.csv"),
     )
-        ground_truth[key] = read_ground_truth_file(joinpath(gt_dir, filename))
+        # Match the scorer and refresh_run_report even in standalone dashboards.
+        total = joinpath(gt_dir, replace(filename, "daily_" => "daily_age_total_"))
+        path = key != "daily_hospitalizations" && isfile(total) ? total : joinpath(gt_dir, filename)
+        ground_truth[key] = read_ground_truth_file(path)
     end
     for (age_key, _) in AGE_BANDS
         for event in ("detections", "deaths")
@@ -154,6 +157,14 @@ function read_trajectory(path, trajectory_id; include_variants=true)
         for key in ("daily_infections", "daily_detections", "daily_deaths", "daily_hospitalizations")
             series[key] = required_series(group, key)
         end
+        episodes = haskey(group, "daily_first_infections") || haskey(group, "daily_reinfections")
+        if episodes
+            for key in ("daily_first_infections", "daily_reinfections")
+                series[key] = required_series(group, key)
+            end
+            series["daily_first_infections"] + series["daily_reinfections"] == series["daily_infections"] ||
+                error("Inconsistent daily episode counts in $path")
+        end
         for (age_key, _) in AGE_BANDS
             for event in ("detections", "deaths")
                 key = "daily_age_$(age_key)_$(event)"
@@ -169,7 +180,9 @@ function read_trajectory(path, trajectory_id; include_variants=true)
             error("Trajectory is missing 'daily_householdcontact'; household attribution cannot be read")
 
         variant_path = joinpath(dirname(path), "strain_daily.jld2")
-        if include_variants && isfile(variant_path)
+        # A previous exporter may have left an unrelated sidecar in the directory.
+        # An episode report contains its authoritative breakdowns in the trajectory.
+        if include_variants && !episodes && isfile(variant_path)
             jldopen(variant_path, "r") do variant_file
                 haskey(variant_file, trajectory_key) ||
                     error("Strain output is missing trajectory '$trajectory_key' in $variant_path")
@@ -180,6 +193,13 @@ function read_trajectory(path, trajectory_id; include_variants=true)
         lengths = length.(values(series))
         all(==(first(lengths)), lengths) ||
             error("Daily series have inconsistent lengths in trajectory '$trajectory_key'")
+        if episodes && include_variants
+            for event in ("infections", "reinfections", "detections", "deaths")
+                variant_keys = variant_series_keys(series, event)
+                !isempty(variant_keys) && sum(series[k] for k in variant_keys) == series["daily_$event"] ||
+                    error("Variant counts do not match daily_$event in $path")
+            end
+        end
         series
     end
 end
@@ -200,7 +220,7 @@ function chart_lines(series, keys, labels, colors; smooth=false)
 end
 
 function draw_panel(io, x0, y0, width, height, title, lines;
-                    y_label="People per day", panel_id="chart")
+                    y_label="Events per day", panel_id="chart")
     isempty(lines) && error("Cannot render an empty chart: $title")
     left = x0 + 58
     right = x0 + width - 18
@@ -390,6 +410,7 @@ function draw_dashboard(path, series, run_name, trajectory_id;
                         ground_truth=Dict{String,Vector{Float64}}())
     days = length(series["daily_infections"])
     total_infections = round(Int, sum(series["daily_infections"]))
+    episodes = haskey(series, "daily_first_infections")
     total_detections = round(Int, sum(series["daily_detections"]))
     total_deaths = round(Int, sum(series["daily_deaths"]))
     household = round(Int, sum(series["daily_householdcontact"]))
@@ -410,7 +431,7 @@ function draw_dashboard(path, series, run_name, trajectory_id;
         println(io, """<text x="40" y="82" class="subtitle">Age groups match RKI bands: ages 0–4, 5–14, 15–34, 35–59, 60–79, and 80+ · Dashed lines show GT</text>""")
 
         metrics = [
-            ("Infections", total_infections),
+            (episodes ? "Infection episodes" : "Infections", total_infections),
             ("Detections", total_detections),
             ("Deaths", total_deaths),
             ("Household-attributed infections*", household),
@@ -451,11 +472,11 @@ function draw_dashboard(path, series, run_name, trajectory_id;
         cumulative_y = has_variant_data ? 1410 : 1010
         if has_variant_data
             draw_panel(io, 40, cumulative_y, 760, 380, "Cumulative epidemic outcomes",
-                cumulative_lines(series, ground_truth); y_label="Cumulative people", panel_id="cumulative-outcomes")
+                cumulative_lines(series, ground_truth); y_label="Cumulative events", panel_id="cumulative-outcomes")
             draw_strain_summary(io, 820, cumulative_y, 420, 380, strain_stats)
         else
             draw_panel(io, 40, cumulative_y, 1200, 380, "Cumulative epidemic outcomes",
-                cumulative_lines(series, ground_truth); y_label="Cumulative people", panel_id="cumulative-outcomes")
+                cumulative_lines(series, ground_truth); y_label="Cumulative events", panel_id="cumulative-outcomes")
         end
         note = "Contact setting is the simulator's transmission-tree attribution; household estimates are approximate and potentially biased."
         has_variant_data && (note *= " Strain panels have no strain-specific ground truth.")
@@ -463,6 +484,8 @@ function draw_dashboard(path, series, run_name, trajectory_id;
         println(io, """</svg>""")
     end
     (infections=total_infections, detections=total_detections, deaths=total_deaths,
+     first_infections=episodes ? round(Int, sum(series["daily_first_infections"])) : nothing,
+     reinfections=episodes ? round(Int, sum(series["daily_reinfections"])) : nothing,
      household_infections=household, household_share=household_share, days=days,
      start_date=start_date, end_date=end_date, strain_statistics=strain_stats)
 end
@@ -477,7 +500,7 @@ function figure_definitions(series; ground_truth=Dict{String,Vector{Float64}}())
         for (key, label, color) in CONTACT_SERIES if haskey(series, "daily_$(key)")
     ]
     figures = [
-        ("daily_epidemic_outcomes", "Daily epidemic outcomes (7-day average)", daily_lines, "People per day"),
+        ("daily_epidemic_outcomes", "Daily epidemic outcomes (7-day average)", daily_lines, "Events per day"),
         ("age_group_detections", "Detections by age group (7-day average)", detection_lines, "Detections per day"),
         ("age_group_deaths", "Deaths by age group (7-day average)", death_lines, "Deaths per day"),
         ("contact_setting_infections", "Infections by attributed contact setting (7-day average)", contact_lines, "Attributed infections per day"),
@@ -489,7 +512,7 @@ function figure_definitions(series; ground_truth=Dict{String,Vector{Float64}}())
     isempty(variant_deaths) ||
         push!(figures, ("strain_deaths", "Deaths by strain (7-day average)", variant_deaths, "Deaths per day"))
     push!(figures, ("cumulative_outcomes", "Cumulative epidemic outcomes",
-                    cumulative_lines(series, ground_truth), "Cumulative people"))
+                    cumulative_lines(series, ground_truth), "Cumulative events"))
     figures
 end
 
@@ -800,9 +823,10 @@ function write_daily_csv(path, series; ground_truth=Dict{String,Vector{Float64}}
     age_columns = ["daily_age_$(band[1])_$(event)" for event in ("detections", "deaths") for band in AGE_BANDS]
     contact_columns = ["daily_$(key)" for (key, _, _) in CONTACT_SERIES if haskey(series, "daily_$(key)")]
     variant_columns = sort!([key for key in keys(series) if startswith(key, "daily_variant_")])
+    episode_columns = [key for key in ("daily_first_infections", "daily_reinfections") if haskey(series, key)]
     value_columns = vcat(
         ["daily_infections", "daily_detections", "daily_deaths", "daily_hospitalizations"],
-        age_columns, contact_columns, variant_columns)
+        age_columns, contact_columns, variant_columns, episode_columns)
     gt_keys = vcat(
         ["daily_detections", "daily_deaths", "daily_hospitalizations"],
         ["daily_age_$(age_key)_$(event)" for event in ("detections", "deaths") for (age_key, _) in AGE_BANDS])
@@ -827,7 +851,8 @@ function write_summary_csv(path, stats, run_name, trajectory_id)
             ("days", stats.days, "Number of daily observations"),
             ("start_date", stats.start_date, "Assumed calendar date for simulation day 1"),
             ("end_date", stats.end_date, "Calendar date for the final simulation day"),
-            ("infections", stats.infections, "Total infections"),
+            ("infections", stats.infections, isnothing(stats.first_infections) ?
+             "Total infections" : "All infection episodes including reinfections"),
             ("detections", stats.detections, "Total detections"),
             ("deaths", stats.deaths, "Total deaths"),
             ("household_attributed_infections_approx", stats.household_infections,
@@ -835,6 +860,10 @@ function write_summary_csv(path, stats, run_name, trajectory_id)
             ("household_share_of_infections_approx", @sprintf("%.6f", stats.household_share),
              "Household-attributed transmission events divided by all infections; approximate, potentially biased"),
         ]
+        if !isnothing(stats.first_infections)
+            push!(rows, ("first_infections", stats.first_infections, "People infected at least once"))
+            push!(rows, ("reinfections", stats.reinfections, "Infection episodes after the first infection per person"))
+        end
         for strain in stats.strain_statistics
             push!(rows, (
                 "strain_$(strain.strain)_detections", round(Int, strain.detections),
