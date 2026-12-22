@@ -131,22 +131,27 @@ completed replicates and displays the replicate closest to that median. A best
 completed output from a stage without a checkpoint is marked provisional.
 `daily_age_total_detections.csv` and
 `daily_age_total_deaths.csv` are preferred for aggregate GT overlays when
-present. The report omits `daily_variant_*` curves from charts and dashboards,
-but includes per-strain cumulative detection and death totals for each
-selected representative trajectory, in the report table and
-`inputs/<fit>_strain_statistics.csv`. Dark figure comes from each saved
+present. Each per-trajectory dashboard includes daily detection/death curves
+by strain and a cumulative detections/deaths breakdown. Its
+`trajectory_summary.csv` records those totals for that trajectory. The report
+landing page links to the dashboards rather than duplicating the breakdown in
+a table. `inputs/<fit>_strain_statistics.csv` remains available for selected
+representatives across horizons. Dark figure comes from each saved
 `evaluation.json`; SLURM candidate groups show median overall and recent ratios
 across completed replicates, with the 2.5–4.0 target status applied to the
 overall ratio. The report also summarizes median overall and recent ratios from
 saved `screen/day_<horizon>/**/evaluation.json` files; its companion CSV retains
 one row per screening evaluation.
 
-Household attack rates are read from saved screening/grid JSON files beside the
-fit directory, including `screen_result.json` and JSON files under `screen/`.
-They are shown as screening metrics, not as fit-trajectory rates. The model's
-measure uses single-introduction household outbreaks with 14-day follow-up.
-If those saved values are absent, the report says so rather than estimating the
-rate from daily household attribution.
+Household attack rates are read from each candidate's saved
+`household_attack_rate.json`, including household and care-unit rates. The
+report plots per-horizon medians across candidate outputs and links a
+candidate-level CSV with rates, counts, and source paths. If a candidate has
+multiple trajectories, its median is computed first so each candidate output
+contributes once to the horizon median. Saved screening/grid JSON metrics
+remain available separately. The model's measure uses single-introduction
+household outbreaks with 14-day follow-up; the report does not infer this rate
+from daily household attribution.
 
 Unchanged trajectory dashboards are reused on later refreshes; changed best
 candidates and new horizons are rendered. The summary table, overview figures,

@@ -344,6 +344,44 @@ function variant_lines(series, event; smooth=true)
     ]
 end
 
+function strain_statistics(series, days)
+    by_strain = Dict{String,Dict{String,Float64}}()
+    for key in keys(series)
+        match_result = match(r"^daily_variant_(detections|deaths)_(.+)$", key)
+        match_result === nothing && continue
+        measure, strain = match_result.captures
+        values = series[key]
+        stop = min(days, length(values))
+        total = stop == 0 ? 0.0 : sum(@view values[1:stop])
+        get!(by_strain, strain, Dict{String,Float64}())[measure] = total
+    end
+    [
+        (
+            strain=strain,
+            detections=get(totals, "detections", 0.0),
+            deaths=get(totals, "deaths", 0.0),
+        )
+        for (strain, totals) in sort!(collect(by_strain); by=first)
+    ]
+end
+
+function draw_strain_summary(io, x, y, width, height, rows)
+    println(io, """<rect x="$x" y="$y" width="$width" height="$height" rx="8" fill="#fff" stroke="#dce3e7"/>""")
+    println(io, """<text x="$(x+18)" y="$(y+30)" class="panel-title">Cumulative detections and deaths by strain</text>""")
+    println(io, """<text x="$(x+18)" y="$(y+66)" class="metric-label">Strain</text>""")
+    println(io, """<text x="$(x+260)" y="$(y+66)" text-anchor="end" class="metric-label">Detections</text>""")
+    println(io, """<text x="$(x+width-18)" y="$(y+66)" text-anchor="end" class="metric-label">Deaths</text>""")
+    for (index, row) in enumerate(rows)
+        row_y = y + 104 + 42 * (index - 1)
+        println(io, """<text x="$(x+18)" y="$row_y" class="legend">$(xml_escape(uppercasefirst(row.strain)))</text>""")
+        println(io, """<text x="$(x+260)" y="$row_y" text-anchor="end" class="legend">$(round(Int, row.detections))</text>""")
+        println(io, """<text x="$(x+width-18)" y="$row_y" text-anchor="end" class="legend">$(round(Int, row.deaths))</text>""")
+    end
+    if isempty(rows)
+        println(io, """<text x="$(x+18)" y="$(y+104)" class="legend">No strain totals recorded</text>""")
+    end
+end
+
 function dashboard_style()
     """text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#263238}.title{font-size:27px;font-weight:700}.subtitle{font-size:14px;fill:#5d6970}.metric{font-size:22px;font-weight:700}.metric-label{font-size:12px;fill:#5d6970}.panel-title{font-size:16px;font-weight:650}.legend{font-size:11px}.tick{font-size:11px;fill:#5d6970}.grid{stroke:#e5e9ec;stroke-width:1}.axis{stroke:#667781;stroke-width:1}.legend-toggle{cursor:pointer}.crosshair{stroke:#34495e;stroke-width:1;stroke-dasharray:4 4}.plot-hit-area{cursor:crosshair}"""
 end
@@ -358,9 +396,10 @@ function draw_dashboard(path, series, run_name, trajectory_id;
     household_share = total_infections == 0 ? 0.0 : household / total_infections
     start_date, end_date = calendar_date(1), calendar_date(days)
 
+    strain_stats = strain_statistics(series, days)
     variant_detection_lines = variant_lines(series, "detections")
     variant_death_lines = variant_lines(series, "deaths")
-    has_variant_data = !isempty(variant_detection_lines) || !isempty(variant_death_lines)
+    has_variant_data = !isempty(strain_stats)
     width, height = 1280, has_variant_data ? 1870 : 1470
     open(path, "w") do io
         println(io, """<svg xmlns="http://www.w3.org/2000/svg" class="dashboard-svg" data-start-date="$(start_date)" width="$width" height="$height" viewBox="0 0 $width $height">""")
@@ -410,8 +449,14 @@ function draw_dashboard(path, series, run_name, trajectory_id;
                     variant_death_lines; panel_id="strain-deaths")
         end
         cumulative_y = has_variant_data ? 1410 : 1010
-        draw_panel(io, 40, cumulative_y, 1200, 380, "Cumulative epidemic outcomes",
-            cumulative_lines(series, ground_truth); y_label="Cumulative people", panel_id="cumulative-outcomes")
+        if has_variant_data
+            draw_panel(io, 40, cumulative_y, 760, 380, "Cumulative epidemic outcomes",
+                cumulative_lines(series, ground_truth); y_label="Cumulative people", panel_id="cumulative-outcomes")
+            draw_strain_summary(io, 820, cumulative_y, 420, 380, strain_stats)
+        else
+            draw_panel(io, 40, cumulative_y, 1200, 380, "Cumulative epidemic outcomes",
+                cumulative_lines(series, ground_truth); y_label="Cumulative people", panel_id="cumulative-outcomes")
+        end
         note = "Contact setting is the simulator's transmission-tree attribution; household estimates are approximate and potentially biased."
         has_variant_data && (note *= " Strain panels have no strain-specific ground truth.")
         println(io, """<text x="40" y="$(height-40)" class="subtitle">$(note)</text>""")
@@ -419,7 +464,7 @@ function draw_dashboard(path, series, run_name, trajectory_id;
     end
     (infections=total_infections, detections=total_detections, deaths=total_deaths,
      household_infections=household, household_share=household_share, days=days,
-     start_date=start_date, end_date=end_date)
+     start_date=start_date, end_date=end_date, strain_statistics=strain_stats)
 end
 
 function figure_definitions(series; ground_truth=Dict{String,Vector{Float64}}())
@@ -790,6 +835,16 @@ function write_summary_csv(path, stats, run_name, trajectory_id)
             ("household_share_of_infections_approx", @sprintf("%.6f", stats.household_share),
              "Household-attributed transmission events divided by all infections; approximate, potentially biased"),
         ]
+        for strain in stats.strain_statistics
+            push!(rows, (
+                "strain_$(strain.strain)_detections", round(Int, strain.detections),
+                "Cumulative detections attributed to $(strain.strain)",
+            ))
+            push!(rows, (
+                "strain_$(strain.strain)_deaths", round(Int, strain.deaths),
+                "Cumulative deaths attributed to $(strain.strain)",
+            ))
+        end
         for (metric, value, definition) in rows
             println(io, join((csv_escape(run_name), trajectory_id, metric, value, csv_escape(definition)), ","))
         end

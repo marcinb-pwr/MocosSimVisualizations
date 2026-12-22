@@ -233,14 +233,15 @@ end
         @test length(figure_definitions(series; ground_truth=ground_truth)) == 5
 
         strain_output_path = joinpath(dir, "strain_daily.jld2")
-        jldopen(strain_output_path, "w") do file
-            group = JLD2.Group(file, "1")
+        cp(output_path, strain_output_path)
+        jldopen(strain_output_path, "a") do file
+            group = file["1"]
             group["daily_variant_detections_chinese"] = [0, 1, 2]
             group["daily_variant_detections_omicron"] = [0, 0, 0]
             group["daily_variant_deaths_chinese"] = [1, 0, 1]
             group["daily_variant_deaths_omicron"] = [0, 0, 0]
         end
-        series = read_trajectory(output_path, 1)
+        series = read_trajectory(strain_output_path, 1)
         @test variant_series_keys(series, "detections") ==
             ["daily_variant_detections_chinese", "daily_variant_detections_omicron"]
         @test sum(series["daily_variant_detections_chinese"]) == 3
@@ -261,6 +262,8 @@ end
         @test stats.household_infections == 3
         @test stats.infections == 6
         @test stats.household_share == 0.5
+        @test only(filter(row -> row.strain == "chinese", stats.strain_statistics)).detections == 3
+        @test only(filter(row -> row.strain == "chinese", stats.strain_statistics)).deaths == 2
         @test occursin("Household counts are model-attributed infection events", read(svg, String))
         @test occursin("Detections by age group (7-day average)", read(svg, String))
         @test occursin("Ages 0–4", read(svg, String))
@@ -271,6 +274,8 @@ end
         @test occursin("GT Ages 0–4", read(svg, String))
         @test occursin("Detections by strain (7-day average)", read(svg, String))
         @test occursin("Deaths by strain (7-day average)", read(svg, String))
+        @test occursin("Cumulative detections and deaths by strain", read(svg, String))
+        @test occursin(">Chinese<", read(svg, String))
         @test occursin("Strain panels have no strain-specific ground truth", read(svg, String))
         @test !occursin("GT Omicron", read(svg, String))
         @test occursin("stroke-dasharray=\"7 4\"", read(svg, String))
@@ -336,6 +341,8 @@ end
         write_daily_csv(daily, series; ground_truth=ground_truth)
         write_summary_csv(summary, stats, "fixture", 1)
         @test length(readlines(daily)) == 4
+        @test occursin("strain_chinese_detections,3,", read(summary, String))
+        @test occursin("strain_chinese_deaths,2,", read(summary, String))
         header = split(readlines(daily)[1], ",")
         daily_values = split(readlines(daily)[2], ",")
         @test header[1:2] == ["simulation_day", "date"]
@@ -457,6 +464,34 @@ end
                 write_report_trajectory(joinpath(candidate_dir, "output_daily.jld2"))
             end
         end
+        candidate_attack_path = joinpath(
+            slurm_batch, "candidate_0002_replicate_001_seed_101",
+            "household_attack_rate.json",
+        )
+        open(candidate_attack_path, "w") do io
+            JSON.print(io, Dict(
+                "method" => "single_introduction",
+                "horizon" => 3,
+                "followup_days" => 14,
+                "trajectories" => [
+                    Dict(
+                        "trajectory_id" => 1,
+                        "households" => Dict(
+                            "households" => 100,
+                            "contacts" => 125,
+                            "secondary_cases" => 31,
+                            "attack_rate" => 0.2456668768544807,
+                        ),
+                        "care_units" => Dict(
+                            "households" => 96,
+                            "contacts" => 2739,
+                            "secondary_cases" => 595,
+                            "attack_rate" => 0.217232566630157,
+                        ),
+                    ),
+                ],
+            ))
+        end
         @test RunReport.candidate_horizons(no_png_run_dir) == [3]
         scored_candidates = RunReport.candidate_scores(
             no_png_run_dir, 3, Dict("temporal_constraints" => Dict()),
@@ -490,6 +525,18 @@ end
         attack_rates = RunReport.saved_household_attack_rates(no_png_run_dir)
         @test length(attack_rates) == 1
         @test only(attack_rates).attack_rate == 0.25
+        candidate_attack_rates = RunReport.candidate_household_attack_rates(no_png_run_dir)
+        @test length(candidate_attack_rates) == 2
+        @test all(row -> row.horizon == 3, candidate_attack_rates)
+        household_rate = only(filter(row -> row.population == "Households",
+                                     candidate_attack_rates))
+        @test household_rate.attack_rate == 0.2456668768544807
+        @test household_rate.households == 100
+        candidate_attack_summary =
+            RunReport.summarize_candidate_household_attack_rates(candidate_attack_rates)
+        @test length(candidate_attack_summary) == 2
+        @test only(filter(row -> row.population == "Care units",
+                          candidate_attack_summary)).evaluations == 1
         screen_dark_rows = RunReport.saved_screen_dark_figures(no_png_run_dir)
         @test length(screen_dark_rows) == 1
         @test only(screen_dark_rows).ratio == 3.1
@@ -543,14 +590,31 @@ end
         @test occursin("2.8000", no_png_index)
         @test occursin("Household attack rate", no_png_index)
         @test occursin("0.250000", no_png_index)
+        @test occursin("24.57%", no_png_index)
+        @test occursin("21.72%", no_png_index)
+        @test occursin("household attack rates by horizon",
+                       lowercase(read(joinpath(no_png_report_dir, "inputs",
+                           "no-png-run_candidate_household_attack_rates.svg"), String)))
         @test occursin("Screening dark-figure statistics", no_png_index)
         @test occursin("3.1000", no_png_index)
         @test occursin("2.9000", no_png_index)
-        @test occursin("Strain-specific statistics", no_png_index)
+        @test !occursin("Strain-specific statistics", no_png_index)
+        dashboard_dir = joinpath(no_png_report_dir, "dashboards", "day_3")
+        dashboard_svg = read(joinpath(dashboard_dir, "trajectory_dashboard.svg"), String)
+        @test occursin("Cumulative detections and deaths by strain", dashboard_svg)
+        @test occursin(">Chinese<", dashboard_svg)
+        @test occursin("Detections by strain (7-day average)", dashboard_svg)
+        dashboard_summary = read(joinpath(dashboard_dir, "trajectory_summary.csv"), String)
+        @test occursin("strain_chinese_detections,6,", dashboard_summary)
+        @test occursin("strain_chinese_deaths,1,", dashboard_summary)
         @test isfile(joinpath(no_png_report_dir, "inputs", "no-png-run_screen_dark_figure.csv"))
         strain_csv = joinpath(no_png_report_dir, "inputs", "no-png-run_strain_statistics.csv")
         @test occursin("\"chinese\",\"6\",\"1\"", read(strain_csv, String))
         @test isfile(joinpath(no_png_report_dir, "inputs", "no-png-run_household_attack_rates.csv"))
+        candidate_rate_csv = read(joinpath(no_png_report_dir, "inputs",
+            "no-png-run_candidate_household_attack_rates.csv"), String)
+        @test occursin("\"Households\"", candidate_rate_csv)
+        @test occursin("\"0.245667\"", candidate_rate_csv)
         @test occursin("dark_figure,recent_dark_figure,dark_figure_status",
                        read(joinpath(no_png_report_dir, "partial_candidate_summary.csv"), String))
     end

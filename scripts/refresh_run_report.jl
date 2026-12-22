@@ -338,6 +338,93 @@ function saved_household_attack_rates(run_dir)
     rows
 end
 
+function candidate_household_attack_rates(run_dir)
+    rows = NamedTuple[]
+    for (directory, _, filenames) in walkdir(run_dir)
+        "household_attack_rate.json" in filenames || continue
+        path = joinpath(directory, "household_attack_rate.json")
+        data = try
+            JSON.parsefile(path)
+        catch
+            continue
+        end
+        data isa AbstractDict || continue
+        source = relpath(path, run_dir)
+        horizon = nothing
+        for part in splitpath(relpath(directory, run_dir))
+            match_result = match(r"^slurm_day_(\d+)_round_", part)
+            if match_result === nothing
+                match_result = match(r"^day_(\d+)_seed_", part)
+            end
+            if match_result !== nothing
+                horizon = parse(Int, match_result.captures[1])
+                break
+            end
+        end
+        if horizon === nothing
+            saved_horizon = get(data, "horizon", nothing)
+            saved_horizon isa Integer && (horizon = Int(saved_horizon))
+        end
+        horizon === nothing && continue
+
+        trajectories = get(data, "trajectories", nothing)
+        trajectories isa AbstractVector || continue
+        for (index, trajectory) in enumerate(trajectories)
+            trajectory isa AbstractDict || continue
+            trajectory_id = string(get(trajectory, "trajectory_id", index))
+            for (unit_key, population) in (("households", "Households"),
+                                           ("care_units", "Care units"))
+                metrics = get(trajectory, unit_key, nothing)
+                metrics isa AbstractDict || continue
+                rate = finite_number(get(metrics, "attack_rate", nothing))
+                (rate === nothing || !(0.0 <= rate <= 1.0)) && continue
+                count_value = key -> finite_number(get(metrics, key, nothing))
+                push!(rows, (
+                    horizon=horizon,
+                    source=source,
+                    candidate=basename(directory),
+                    trajectory_id=trajectory_id,
+                    population=population,
+                    attack_rate=rate,
+                    households=count_value("households"),
+                    contacts=count_value("contacts"),
+                    secondary_cases=count_value("secondary_cases"),
+                    direct_cases=count_value("direct_cases"),
+                    later_generation_cases=count_value("later_generation_cases"),
+                    households_without_spread=count_value("households_without_spread"),
+                    excluded_recent_households=count_value("excluded_recent_households"),
+                    excluded_non_single_introductions=count_value("excluded_non_single_introductions"),
+                ))
+            end
+        end
+    end
+    sort!(rows; by=row -> (row.horizon, row.source, row.trajectory_id, row.population))
+end
+
+function summarize_candidate_household_attack_rates(rows)
+    by_output = Dict{Tuple{Int,String,String},Vector{Float64}}()
+    for row in rows
+        push!(get!(by_output, (row.horizon, row.population, row.source), Float64[]),
+              row.attack_rate)
+    end
+    by_horizon = Dict{Tuple{Int,String},Vector{Float64}}()
+    for ((horizon, population, _), rates) in by_output
+        push!(get!(by_horizon, (horizon, population), Float64[]), median(rates))
+    end
+    summaries = [
+        (
+            horizon=horizon,
+            population=population,
+            evaluations=length(rates),
+            median_attack_rate=median(rates),
+            min_attack_rate=minimum(rates),
+            max_attack_rate=maximum(rates),
+        )
+        for ((horizon, population), rates) in by_horizon
+    ]
+    sort!(summaries; by=row -> (row.horizon, row.population))
+end
+
 finite_number(value) =
     value isa Real && isfinite(Float64(value)) ? Float64(value) : nothing
 
@@ -395,6 +482,71 @@ function write_household_attack_rates_csv(path, rows)
                 @sprintf("%.6f", row.attack_rate))), ","))
         end
     end
+end
+
+function write_candidate_household_attack_rates_csv(path, rows)
+    optional(value) = value === nothing ? "" : @sprintf("%.0f", value)
+    open(path, "w") do io
+        println(io, "horizon,candidate,trajectory_id,population,attack_rate,households,contacts," *
+                    "secondary_cases,direct_cases,later_generation_cases,households_without_spread," *
+                    "excluded_recent_households,excluded_non_single_introductions,source")
+        for row in rows
+            values = (
+                row.horizon, row.candidate, row.trajectory_id, row.population,
+                @sprintf("%.6f", row.attack_rate), optional(row.households),
+                optional(row.contacts), optional(row.secondary_cases),
+                optional(row.direct_cases), optional(row.later_generation_cases),
+                optional(row.households_without_spread),
+                optional(row.excluded_recent_households),
+                optional(row.excluded_non_single_introductions), row.source,
+            )
+            println(io, join(csv_escape.(values), ","))
+        end
+    end
+end
+
+function write_candidate_household_attack_rate_svg(path, summaries)
+    isempty(summaries) && return false
+    horizons = sort!(unique(row.horizon for row in summaries))
+    summary_by_key = Dict((row.horizon, row.population) => row for row in summaries)
+    width, left, right = 1100, 190, 900
+    top, row_height = 92, 62
+    height = top + length(horizons) * row_height + 48
+    maximum_rate = min(1.0, max(0.5,
+        ceil(maximum(row.max_attack_rate for row in summaries) * 10) / 10))
+    plot_width = right - left
+    open(path, "w") do io
+        println(io, """<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" width="$width" height="$height" viewBox="0 0 $width $height">""")
+        println(io, """<title id="title">Household attack rates by horizon</title>""")
+        println(io, """<desc id="desc">Median saved household and care-unit attack rates across candidate outputs for each horizon.</desc>""")
+        println(io, """<rect width="100%" height="100%" fill="#fff"/>""")
+        println(io, """<text x="24" y="32" font-family="sans-serif" font-size="22" font-weight="700">Median attack rate across saved candidate outputs</text>""")
+        println(io, """<circle cx="705" cy="61" r="7" fill="#2563eb"/><text x="720" y="66" font-family="sans-serif" font-size="14">Households</text>""")
+        println(io, """<circle cx="845" cy="61" r="7" fill="#d97706"/><text x="860" y="66" font-family="sans-serif" font-size="14">Care units</text>""")
+        for tick_index in 0:5
+            rate = maximum_rate * tick_index / 5
+            x = left + plot_width * tick_index / 5
+            println(io, """<line x1="$x" y1="$(top - 12)" x2="$x" y2="$(height - 28)" stroke="#e2e8f0"/>""")
+            println(io, """<text x="$x" y="$(top - 22)" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#475569">$(@sprintf("%.0f%%", 100 * rate))</text>""")
+        end
+        for (horizon_index, horizon) in enumerate(horizons)
+            group_top = top + (horizon_index - 1) * row_height
+            println(io, """<text x="22" y="$(group_top + 25)" font-family="sans-serif" font-size="15" font-weight="600">Day $horizon</text>""")
+            for (unit_index, population, color) in (
+                (1, "Households", "#2563eb"), (2, "Care units", "#d97706"),
+            )
+                summary = get(summary_by_key, (horizon, population), nothing)
+                summary === nothing && continue
+                y = group_top + 13 + (unit_index - 1) * 24
+                bar_width = plot_width * summary.median_attack_rate / maximum_rate
+                println(io, """<rect x="$left" y="$y" width="$bar_width" height="14" rx="4" fill="$color"/>""")
+                label_x = min(left + bar_width + 9, right - 3)
+                println(io, """<text x="$label_x" y="$(y + 12)" font-family="sans-serif" font-size="13" fill="#263238">$(@sprintf("%.2f%% · n=%d", 100 * summary.median_attack_rate, summary.evaluations))</text>""")
+            end
+        end
+        println(io, """</svg>""")
+    end
+    true
 end
 
 best_run(results, horizon) = begin
@@ -741,7 +893,9 @@ function write_overview_figures(output_dir, prefix, horizons, selected, series_b
 end
 
 function write_report_html(path, options, rows, stable_horizons, prefix, latest_checkpoint;
-                           strain_rows=NamedTuple[], attack_rate_rows=NamedTuple[],
+                           attack_rate_rows=NamedTuple[],
+                           candidate_attack_summary=NamedTuple[],
+                           candidate_attack_chart=nothing,
                            screen_dark_rows=NamedTuple[],
                            include_png=true)
     run_dir = options["run-dir"]
@@ -751,7 +905,7 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
     timestamp = Dates.format(now(), dateformat"yyyy-mm-dd HH:MM:SS")
     note = "Refreshed $timestamp from $(run_dir). No simulations were replayed. " *
            "Aggregate detection/death overlays use scorer GT totals when available. " *
-           "Daily strain curves are excluded; numeric strain totals are included."
+           "Strain curves and cumulative per-strain detections/deaths are shown in each trajectory dashboard."
     warning = if !checkpoint_exists(run_dir, latest_horizon)
         "Day $latest_horizon is in progress: $(latest.counts.completed) completed, " *
         "$(latest.counts.failed) failed, $(latest.counts.unfinished) unfinished. " *
@@ -810,21 +964,6 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
         <article><h3>Deaths</h3><a href="$(deaths)$(image_extension)"><img src="$(deaths)$(image_extension)" alt="Best deaths by horizon versus ground truth"></a><p><a href="$(deaths).svg">SVG</a></p></article></div>
         <p><a href="$(daily)" download>Daily comparison CSV</a> · <a href="$(scores)" download>Candidate score CSV</a></p></section>"""
     end
-    strain_table = IOBuffer()
-    for row in strain_rows
-        println(strain_table,
-            "<tr><td>Day $(row.horizon)</td><td>$(escape_html(row.strain))</td>" *
-            "<td>$(@sprintf("%.0f", row.detections))</td>" *
-            "<td>$(@sprintf("%.0f", row.deaths))</td>" *
-            "<td><code>$(escape_html(row.run))</code></td></tr>")
-    end
-    strain_section = if isempty(strain_rows)
-        "<p>No saved strain-specific detection/death series were found in the selected outputs.</p>"
-    else
-        """<div class="table-wrap"><table><thead><tr><th>Horizon</th><th>Strain</th>
-        <th>Cumulative detections</th><th>Cumulative deaths</th><th>Representative run</th>
-        </tr></thead><tbody>$(String(take!(strain_table)))</tbody></table></div>"""
-    end
     attack_table = IOBuffer()
     for row in attack_rate_rows
         println(attack_table,
@@ -838,6 +977,31 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
     else
         """<div class="table-wrap"><table><thead><tr><th>Saved source</th><th>Metric</th>
         <th>Household attack rate</th></tr></thead><tbody>$(String(take!(attack_table)))</tbody></table></div>"""
+    end
+    attack_summary_by_key = Dict(
+        (row.horizon, row.population) => row for row in candidate_attack_summary
+    )
+    candidate_attack_summary_table = IOBuffer()
+    summary_rate_text = summary -> summary === nothing ? "Not recorded" :
+        string(@sprintf("%.2f%%", 100 * summary.median_attack_rate),
+               " (n=", summary.evaluations, ")")
+    for horizon in sort!(unique(row.horizon for row in candidate_attack_summary))
+        households = get(attack_summary_by_key, (horizon, "Households"), nothing)
+        care_units = get(attack_summary_by_key, (horizon, "Care units"), nothing)
+        println(candidate_attack_summary_table,
+            "<tr><td>Day $horizon</td>" *
+            "<td>$(summary_rate_text(households))</td>" *
+            "<td>$(summary_rate_text(care_units))</td></tr>")
+    end
+    candidate_attack_chart_html = candidate_attack_chart === nothing ? "" :
+        """<img src="$(candidate_attack_chart)" alt="Median household and care-unit attack rates by horizon">"""
+    candidate_attack_section = if isempty(candidate_attack_summary)
+        "<p>No candidate <code>household_attack_rate.json</code> files were found.</p>"
+    else
+        """<p>Median of saved candidate-level rates by horizon. Each candidate output contributes once; if it contains multiple trajectories, their median is used. The rate uses the saved single-introduction, 14-day follow-up calculation.</p>
+        $(candidate_attack_chart_html)
+        <div class="table-wrap"><table><thead><tr><th>Horizon</th><th>Household median</th><th>Care-unit median</th></tr></thead><tbody>$(String(take!(candidate_attack_summary_table)))</tbody></table></div>
+        <p><a href="inputs/$(prefix)_candidate_household_attack_rates.csv">Download candidate-level rates and counts CSV</a></p>"""
     end
     screen_dark_summary = IOBuffer()
     for horizon in sort!(unique(row.horizon for row in screen_dark_rows))
@@ -892,14 +1056,11 @@ function write_report_html(path, options, rows, stable_horizons, prefix, latest_
                     "<a href=\"inputs/$(prefix)_screen_dark_figure.csv\">Download values CSV</a>.</p>")
         println(io, screen_dark_section, "</section>")
         println(io, "<section><h2>Household attack rate</h2>")
-        println(io, "<p>These are saved screening/grid metrics, not rates inferred from household-attributed daily infections. " *
-                    "The model’s definition uses single-introduction household outbreaks and 14-day follow-up. " *
+        println(io, candidate_attack_section)
+        println(io, "<h3>Additional saved screening/grid metrics</h3>")
+        println(io, "<p>These are separate saved screening/grid values; they are not inferred from household-attributed daily infections. " *
                     "<a href=\"inputs/$(prefix)_household_attack_rates.csv\">Download values CSV</a>.</p>")
         println(io, attack_section, "</section>")
-        println(io, "<section><h2>Strain-specific statistics</h2>")
-        println(io, "<p>Cumulative per-strain detections and deaths for each selected representative trajectory. " *
-                    "No strain curves are plotted. <a href=\"inputs/$(prefix)_strain_statistics.csv\">Download values CSV</a>.</p>")
-        println(io, strain_section, "</section>")
         println(io, "<section><h2>Best interactive trajectory per horizon</h2><div class=\"grid\">")
         write(io, String(take!(cards)))
         println(io, "</div></section></body></html>")
@@ -956,6 +1117,8 @@ function refresh_report(args)
         candidates_by_horizon,
     )
     attack_rate_rows = saved_household_attack_rates(run_dir)
+    candidate_attack_rows = candidate_household_attack_rates(run_dir)
+    candidate_attack_summary = summarize_candidate_household_attack_rates(candidate_attack_rows)
     screen_dark_rows = saved_screen_dark_figures(run_dir)
     write_screen_dark_figure_csv(
         joinpath(inputs_dir, "$(prefix)_screen_dark_figure.csv"),
@@ -965,6 +1128,17 @@ function refresh_report(args)
         joinpath(inputs_dir, "$(prefix)_household_attack_rates.csv"),
         attack_rate_rows,
     )
+    write_candidate_household_attack_rates_csv(
+        joinpath(inputs_dir, "$(prefix)_candidate_household_attack_rates.csv"),
+        candidate_attack_rows,
+    )
+    candidate_attack_chart = if isempty(candidate_attack_summary)
+        nothing
+    else
+        chart_path = joinpath(inputs_dir, "$(prefix)_candidate_household_attack_rates.svg")
+        write_candidate_household_attack_rate_svg(chart_path, candidate_attack_summary)
+        "inputs/$(prefix)_candidate_household_attack_rates.svg"
+    end
     strain_rows = isempty(stable_horizons) ? NamedTuple[] :
         selected_strain_statistics(selected, stable_horizons)
     write_strain_statistics_csv(
@@ -1004,7 +1178,6 @@ function refresh_report(args)
                 candidate.directory,
                 "--output-dir", dashboard_dir,
                 "--gt-dir", gt_alias_dir,
-                "--exclude-variants",
             ]
             include_png || push!(visualizer_args, "--no-png")
             TrajectoryVisualization.main(visualizer_args)
@@ -1021,7 +1194,8 @@ function refresh_report(args)
     write_report_html(
         joinpath(output_dir, "index.html"), options, rows,
         stable_horizons, prefix, latest_checkpoint;
-        strain_rows, attack_rate_rows, screen_dark_rows, include_png=include_png,
+        attack_rate_rows, candidate_attack_summary,
+        candidate_attack_chart, screen_dark_rows, include_png=include_png,
     )
     latest = last(rows)
     println("Report: ", joinpath(output_dir, "index.html"))
